@@ -1,4 +1,18 @@
 import SwiftUI
+import UIKit
+
+private let portraitsByName = [
+    "Винсент": "vincent", "Винсент (кошмар)": "vincent_nightmare",
+    "Кэтрин": "catherine", "Кэтрин Макбрайд": "katherine",
+    "Рин": "rin", "Орландо": "orlando", "Джонни": "jonny", "Тоби": "toby",
+    "Эрика": "erica", "Босс": "boss", "Мэттон": "mutton", "Триша": "trisha",
+    "Стив": "steve", "Архангел": "archangel", "Родерик": "roderick", "Астарот": "astaroth"
+]
+private func art(_ path: String) -> Image {
+    let full = "Assets/" + path + ".png"
+    if let image = UIImage(named: full) { return Image(uiImage: image) }
+    return Image(uiImage: UIImage(named: "Assets/Icons/generic.png") ?? UIImage())
+}
 
 @main
 struct Companion: App {
@@ -39,18 +53,41 @@ private struct SceneData {
 
 private let scenes = [
     SceneData(name: "Последний поезд", lines: [
-        ("Мира", "Ты тоже видишь свет в окне напротив?"),
-        ("Лев", "Да. Странно, станцию закрыли ещё в прошлом году."),
-        ("Мира", "Тогда кто нам машет с платформы?")]),
+        ("Рин", "Ты тоже видишь свет в окне напротив?"),
+        ("Винсент", "Да. Странно, станцию закрыли ещё в прошлом году."),
+        ("Рин", "Тогда кто нам машет с платформы?")]),
     SceneData(name: "Записка", lines: [
-        ("Лев", "Смотри, под часами лежит конверт."),
-        ("Мира", "Здесь наши имена. И завтрашняя дата.")]),
+        ("Винсент", "Смотри, под часами лежит конверт."),
+        ("Рин", "Здесь наши имена. И завтрашняя дата.")]),
     SceneData(name: "На мосту", lines: [
-        ("Мира", "Слышишь? Поезд всё-таки пришёл."),
-        ("Лев", "А часы так и стоят.")])
+        ("Рин", "Слышишь? Поезд всё-таки пришёл."),
+        ("Винсент", "А часы так и стоят.")])
 ]
 
+private struct Bubble: Identifiable {
+    let scene: Int
+    let line: Int
+    var id: String { "\(scene)-\(line)" }
+}
+
+private let transcript = scenes.indices.flatMap { chapter in
+    scenes[chapter].lines.indices.map { Bubble(scene: chapter, line: $0) }
+}
+
+private struct BottomEdge: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
 private struct Reader: View {
+    @AppStorage("demo.firstSeen") private var firstSeen = 0
+    @State private var readingHistory = false
+    private var cursor: Int { scenes.prefix(scene).reduce(line) { $0 + $1.lines.count } }
+    private var start: Int { min(max(0, firstSeen), cursor) }
+    private var arrival: AnyTransition {
+        reduceMotion ? .identity : .asymmetric(
+            insertion: .opacity.combined(with: .offset(y: 16)), removal: .opacity)
+    }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var opaque
     @AppStorage("demo.scene") private var scene = 0
@@ -88,7 +125,7 @@ private struct Reader: View {
                         ToolbarItem(placement: .navigationBarTrailing) {
                             Button { back() } label: {
                                 Image(systemName: "arrow.uturn.backward").frame(minWidth: 44, minHeight: 44)
-                            }.disabled(line == 0 && scene == 0).accessibilityLabel("Предыдущая реплика")
+                            }.disabled(cursor == start).accessibilityLabel("Предыдущая реплика")
                         }
                     }
             }
@@ -120,50 +157,85 @@ private struct Reader: View {
     }
 
     private var reader: some View {
-        GeometryReader { bounds in
-            ScrollView {
-                VStack(spacing: 14) {
-                    ForEach(max(0, line - 1)...line, id: \.self) { i in
-                        card(i).id(scene * 1000 + i)
+        ScrollViewReader { proxy in
+            VStack(spacing: 0) {
+                GeometryReader { bounds in
+                    ScrollView {
+                        VStack(spacing: 14) {
+                            ForEach(transcript[start...cursor]) { bubble in
+                                VStack(spacing: 12) {
+                                    if bubble.line == 0 {
+                                        Text(scenes[bubble.scene].name)
+                                            .font(.caption.weight(.semibold))
+                                            .padding(.horizontal, 14).padding(.vertical, 6)
+                                            .background(.black.opacity(0.62), in: Capsule())
+                                    }
+                                    card(bubble)
+                                }
+                                .id(bubble.id).transition(arrival)
+                            }
+                        }
+                        .padding(.horizontal, 18).padding(.vertical, 12)
+                        .frame(maxWidth: 660)
+                        .frame(maxWidth: .infinity, minHeight: bounds.size.height, alignment: .top)
+                        .background(GeometryReader { box in
+                            Color.clear.preference(key: BottomEdge.self,
+                                value: box.frame(in: .named("reader")).maxY)
+                        })
+                        .contentShape(Rectangle()).onTapGesture { proceed(proxy) }
+                        .animation(motion, value: cursor)
                     }
-                    Spacer(minLength: 36)
+                    .coordinateSpace(name: "reader")
+                    .onPreferenceChange(BottomEdge.self) { edge in
+                        readingHistory = edge > bounds.size.height + 40
+                    }
+                    .onAppear { reveal(proxy, animated: false) }
+                    .onChange(of: cursor) { _ in reveal(proxy, animated: true) }
                 }
-                .padding(.horizontal, 18).padding(.top, 20)
-                .frame(maxWidth: 660)
-                .frame(maxWidth: .infinity, minHeight: bounds.size.height, alignment: .top)
-                .contentShape(Rectangle()).onTapGesture { advance() }
+                Button { proceed(proxy) } label: {
+                    HStack(spacing: 9) {
+                        Image(systemName: readingHistory ? "arrow.down" : (done ? "checkmark" : "hand.tap"))
+                        Text(readingHistory ? "К последней реплике" : hint)
+                            .font(.subheadline.weight(.medium))
+                    }.padding(.horizontal, 18).frame(minHeight: 50).floating()
+                }.buttonStyle(.plain).disabled(done && !readingHistory).padding(.bottom, 10)
             }
-            .id(scene * 1000 + line)
-        }
-        .safeAreaInset(edge: .bottom) {
-            Button(action: advance) {
-                HStack(spacing: 9) {
-                    Image(systemName: done ? "checkmark" : "hand.tap")
-                    Text(hint).font(.subheadline.weight(.medium))
-                }.padding(.horizontal, 18).frame(minHeight: 50).floating()
-            }.buttonStyle(.plain).disabled(done).padding(.bottom, 10)
         }
         .background {
             ZStack {
-                LinearGradient(colors: [ink, Color(red: 0.25, green: 0.08, blue: 0.16), .black],
-                               startPoint: .topLeading, endPoint: .bottomTrailing)
-                RadialGradient(colors: [rose.opacity(0.35), .clear], center: .trailing,
-                               startRadius: 0, endRadius: 390)
-                Image(systemName: "moon.stars.fill").font(.system(size: 144))
-                    .foregroundStyle(rose.opacity(0.12)).offset(y: 120).accessibilityHidden(true)
+                GeometryReader { box in
+                    art("Background/background").resizable().scaledToFill()
+                        .frame(width: box.size.width, height: box.size.height).clipped()
+                        .accessibilityHidden(true)
+                }
+                LinearGradient(colors: [.black.opacity(0.64), .black.opacity(0.16), .black.opacity(0.62)],
+                               startPoint: .top, endPoint: .bottom)
             }.ignoresSafeArea()
         }
     }
 
-    private func card(_ i: Int) -> some View {
-        let entry = current.lines[i]
-        let active = i == line
+    private func reveal(_ proxy: ScrollViewProxy, animated: Bool) {
+        let id = transcript[cursor].id
+        DispatchQueue.main.async {
+            withAnimation(animated ? motion : nil) { proxy.scrollTo(id, anchor: .bottom) }
+        }
+    }
+
+    private func proceed(_ proxy: ScrollViewProxy) {
+        if readingHistory { reveal(proxy, animated: true) }
+        else { advance() }
+    }
+
+    private func card(_ bubble: Bubble) -> some View {
+        let entry = scenes[bubble.scene].lines[bubble.line]
+        let active = bubble.scene == scene && bubble.line == line
         let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
                 if portraits {
-                    Text(String(entry.0.prefix(1))).font(.headline)
-                        .frame(width: 38, height: 38)
+                    art("Icons/" + (portraitsByName[entry.0] ?? "generic"))
+                        .resizable().scaledToFill()
+                        .frame(width: 48, height: 48).clipShape(Circle())
                         .background(rose.opacity(0.17), in: Circle()).accessibilityHidden(true)
                 }
                 Text(entry.0).font(.headline)
@@ -182,7 +254,7 @@ private struct Reader: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("Catherine").font(.system(.title, design: .serif).italic().bold())
+                    art("Logo/logo").resizable().scaledToFit().frame(maxWidth: 182).accessibilityLabel("Catherine")
                     Spacer()
                     Button { toggleMenu() } label: {
                         Image(systemName: "xmark").frame(width: 44, height: 44)
@@ -219,7 +291,7 @@ private struct Reader: View {
                 ForEach(scenes.indices, id: \.self) { n in
                     if query.isEmpty || scenes[n].name.localizedCaseInsensitiveContains(query) {
                         Button {
-                            jump(n)
+                            firstSeen = scenes.prefix(n).reduce(0) { $0 + $1.lines.count }; answer = ""; jump(n)
                             panel = nil
                         } label: {
                             HStack {
@@ -239,7 +311,7 @@ private struct Reader: View {
             }
         case .guide:
             List {
-                Text("Коснитесь области диалога, чтобы перейти к следующей реплике. Стрелка вверху возвращает на шаг назад.")
+                Text("Коснитесь области диалога, чтобы перейти к следующей реплике. Прокрутите вверх, чтобы перечитать диалог. Кнопка внизу вернёт вас к последней реплике. Стрелка вверху отменяет последний шаг.")
                 Text("Во второй сцене выберите английский вопрос с экрана игры и прочитайте перевод. Повторите свой выбор в игре.")
                 Text("Демо содержит три вымышленные сцены. Позиция сохраняется на устройстве.")
             }
@@ -247,7 +319,7 @@ private struct Reader: View {
             Form {
                 Toggle("Крупный текст", isOn: $large)
                 Toggle("Аватары", isOn: $portraits)
-                Button("Начать демо заново") { answer = ""; jump(0); panel = nil }
+                Button("Начать демо заново") { firstSeen = 0; answer = ""; jump(0); panel = nil }
             }
         }
     }
@@ -264,6 +336,8 @@ private struct Reader: View {
         else { jump(scene + 1) }
     }
     private func back() {
+        guard cursor > start else { return }
+        if scene == 2 && line == 0 { answer = "" }
         if line > 0 { line -= 1 }
         else if scene > 0 {
             scene -= 1
@@ -303,4 +377,5 @@ private struct QuestionPicker: View {
         }
     }
 }
+
 
