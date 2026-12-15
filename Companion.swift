@@ -34,10 +34,11 @@ private extension View {
 }
 
 private enum Panel: String, Identifiable, CaseIterable {
-    case scenes = "Выбор сцены", progress = "Прогресс", guide = "Как пользоваться", settings = "Настройки"
+    case scenes = "Выбор главы", branches = "Ветки", progress = "Прогресс", guide = "Как пользоваться", settings = "Настройки"
     var id: String { rawValue }
     var symbol: String {
         switch self {
+        case .branches: return "arrow.triangle.branch"
         case .scenes: return "film.stack"
         case .progress: return "chart.bar"
         case .guide: return "book"
@@ -51,18 +52,23 @@ private struct SceneData {
     let lines: [(String, String)]
 }
 
-private let scenes = [
+private let questions = ["Where should we meet?", "When should we leave?"]
+private let prompts = ["Где встретимся?", "Когда отправимся?"]
+private let options = [["У моста", "На станции"], ["Сейчас", "Утром"]]
+private func story(_ place: Int, _ time: Int) -> [SceneData] {
+    [
     SceneData(name: "Последний поезд", lines: [
         ("Рин", "Ты тоже видишь свет в окне напротив?"),
         ("Винсент", "Да. Странно, станцию закрыли ещё в прошлом году."),
         ("Рин", "Тогда кто нам машет с платформы?")]),
     SceneData(name: "Записка", lines: [
-        ("Винсент", "Смотри, под часами лежит конверт."),
+        ("Винсент", place == 1 ? "Смотри, в кассе оставили конверт." : "Смотри, под перилами моста спрятан конверт."),
         ("Рин", "Здесь наши имена. И завтрашняя дата.")]),
-    SceneData(name: "На мосту", lines: [
-        ("Рин", "Слышишь? Поезд всё-таки пришёл."),
-        ("Винсент", "А часы так и стоят.")])
+    SceneData(name: place == 1 ? "На станции" : "На мосту", lines: [
+        ("Рин", time == 1 ? "Уже рассвело. Слышишь? Поезд всё-таки пришёл." : "Мы как раз успели. Слышишь гудок?"),
+        ("Винсент", place == 1 ? "На табло наши имена. А часы так и стоят." : "С моста видно, что в поезде никого нет.")])
 ]
+}
 
 private struct Bubble: Identifiable {
     let scene: Int
@@ -70,8 +76,9 @@ private struct Bubble: Identifiable {
     var id: String { "\(scene)-\(line)" }
 }
 
-private let transcript = scenes.indices.flatMap { chapter in
-    scenes[chapter].lines.indices.map { Bubble(scene: chapter, line: $0) }
+private let template = story(-1, -1)
+private let transcript = template.indices.flatMap { chapter in
+    template[chapter].lines.indices.map { Bubble(scene: chapter, line: $0) }
 }
 
 private struct BottomEdge: PreferenceKey {
@@ -81,18 +88,53 @@ private struct BottomEdge: PreferenceKey {
 
 private struct Reader: View {
     @AppStorage("demo.firstSeen") private var firstSeen = 0
+    @GestureState private var dragging = false
+    @State private var pull: CGFloat = 0
+    @State private var eligible: Bool?
+    private var pullFraction: CGFloat { min(1, pull / 84) }
+    private var spring: Animation? {
+        reduceMotion ? nil : .spring(response: 0.44, dampingFraction: 0.62, blendDuration: 0.08)
+    }
+
+    private var pullGesture: some Gesture {
+        DragGesture(minimumDistance: 7, coordinateSpace: .global)
+            .updating($dragging) { _, active, _ in active = true }
+            .onChanged { value in
+                let y = -value.translation.height
+                if eligible == nil {
+                    eligible = !readingHistory && !last && !menu && panel == nil && !question
+                        && y > abs(value.translation.width) * 1.15
+                }
+                guard eligible == true else { return }
+                pull = min(160, max(0, y))
+            }
+            .onEnded { value in
+                let y = -value.translation.height
+                let commit = eligible == true && !last && !menu && !question && panel == nil
+                    && y >= 56 && y > abs(value.translation.width)
+                eligible = nil
+                withAnimation(spring) {
+                    pull = 0
+                    if commit { line += 1 }
+                }
+            }
+    }
+
     @State private var readingHistory = false
     private var cursor: Int { scenes.prefix(scene).reduce(line) { $0 + $1.lines.count } }
     private var start: Int { min(max(0, firstSeen), cursor) }
     private var arrival: AnyTransition {
         reduceMotion ? .identity : .asymmetric(
-            insertion: .opacity.combined(with: .offset(y: 16)), removal: .opacity)
+            insertion: .offset(y: 64).combined(with: .scale(scale: 0.94, anchor: .bottom)), removal: .opacity)
     }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var opaque
     @AppStorage("demo.scene") private var scene = 0
     @AppStorage("demo.line") private var line = 0
-    @AppStorage("demo.answer") private var answer = ""
+    @AppStorage("branch.place") private var place = -1
+    @AppStorage("branch.time") private var time = -1
+    private var answers: [Int] { [place, time] }
+    private var scenes: [SceneData] { story(place, time) }
     @AppStorage("largeText") private var large = false
     @AppStorage("portraits") private var portraits = true
     @State private var menu = false
@@ -105,9 +147,7 @@ private struct Reader: View {
     private var done: Bool { last && scene == scenes.count - 1 }
     private var motion: Animation? { reduceMotion ? nil : .easeInOut(duration: 0.24) }
     private var hint: String {
-        if done { return "Конец демо" }
-        if last && scene == 1 { return "Выбрать вопрос" }
-        return last ? "Следующая сцена" : "Коснитесь, чтобы продолжить"
+        done ? "Ветки · Конец демо" : "Потяните вверх, чтобы продолжить"
     }
 
     var body: some View {
@@ -129,6 +169,14 @@ private struct Reader: View {
                         }
                     }
             }
+            .simultaneousGesture(pullGesture)
+            .onChange(of: dragging) { active in
+                if !active {
+                    DispatchQueue.main.async {
+                        if !dragging { eligible = nil; withAnimation(spring) { pull = 0 } }
+                    }
+                }
+            }
             .accessibilityHidden(menu)
             if menu {
                 Color.black.opacity(0.5).ignoresSafeArea().onTapGesture { toggleMenu() }
@@ -148,12 +196,45 @@ private struct Reader: View {
             }.tint(rose)
         }
         .sheet(isPresented: $question) {
-            QuestionPicker { value in
-                answer = value
-                question = false
-                jump(2)
+            NavigationStack {
+                List {
+                    if scene < questions.count { NavigationLink(questions[scene]) { decision(scene) } }
+                }.navigationTitle("Вопрос на экране")
+                .toolbar { ToolbarItem(placement: .cancellationAction) {
+                    Button("Закрыть") { question = false }
+                }}
             }.tint(rose)
         }
+    }
+
+    private func decision(_ n: Int) -> some View {
+        List {
+            Section {
+                ForEach(0..<2, id: \.self) { choice in
+                    Button {
+                        if answers[n] != choice {
+                            if n == 0 { place = choice; time = -1 } else { time = choice }
+                            firstSeen = min(firstSeen, scenes.prefix(n).reduce(0) { $0 + $1.lines.count })
+                            jump(n)
+                            line = scenes[n].lines.count - 1
+                        }
+                        question = false
+                        panel = nil
+                    } label: {
+                        HStack {
+                            Text(options[n][choice])
+                            if answers[n] == choice { Image(systemName: "checkmark") }
+                        }
+                    }
+                }
+            } header: {
+                Text(prompts[n]).font(.title2).textCase(nil)
+            } footer: {
+                if answers[n] >= 0 || scene > n {
+                    Text("Изменение вернёт вас к развилке и уберёт последующие решения.")
+                }
+            }
+        }.navigationTitle("Ваш ответ")
     }
 
     private var reader: some View {
@@ -182,9 +263,20 @@ private struct Reader: View {
                             Color.clear.preference(key: BottomEdge.self,
                                 value: box.frame(in: .named("reader")).maxY)
                         })
-                        .contentShape(Rectangle()).onTapGesture { proceed(proxy) }
-                        .animation(motion, value: cursor)
+                        .contentShape(Rectangle())
+                        .animation(spring, value: cursor)
                     }
+                    .overlay(alignment: .bottom) {
+                        if !last && pull > 0 && cursor + 1 < transcript.count {
+                            card(transcript[cursor + 1], preview: true)
+                                .padding(.horizontal, 18).frame(maxWidth: 660)
+                                .opacity(Double(min(1, pullFraction * 1.6)))
+                                .scaleEffect(reduceMotion ? 1 : 0.95 + 0.05 * pullFraction, anchor: .bottom)
+                                .offset(y: reduceMotion ? 0 : 140 * (1 - pullFraction) - 8)
+                                .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
+                                .allowsHitTesting(false).accessibilityHidden(true)
+                        }
+                    }.clipped()
                     .coordinateSpace(name: "reader")
                     .onPreferenceChange(BottomEdge.self) { edge in
                         readingHistory = edge > bounds.size.height + 40
@@ -192,13 +284,45 @@ private struct Reader: View {
                     .onAppear { reveal(proxy, animated: false) }
                     .onChange(of: cursor) { _ in reveal(proxy, animated: true) }
                 }
-                Button { proceed(proxy) } label: {
-                    HStack(spacing: 9) {
-                        Image(systemName: readingHistory ? "arrow.down" : (done ? "checkmark" : "hand.tap"))
-                        Text(readingHistory ? "К последней реплике" : hint)
+                if last && !done && !readingHistory {
+                    Button { advance() } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(answers[scene] < 0 ? "Развилка · 0\(scene + 1)" : "Следующая глава · 0\(scene + 2)")
+                                    .font(.subheadline.bold()).textCase(.uppercase)
+                                Text(answers[scene] < 0 ? "Сделать выбор" : scenes[scene + 1].name)
+                                    .font(.title2.bold())
+                            }
+                            Spacer()
+                            Image(systemName: "arrow.right").font(.title2.bold())
+                        }.multilineTextAlignment(.leading).foregroundStyle(ink)
+                         .padding(.horizontal, 22).padding(.vertical, 14)
+                         .frame(maxWidth: 620, minHeight: 80)
+                         .background(rose.gradient, in: RoundedRectangle(cornerRadius: 25))
+                    }.buttonStyle(.plain).padding(.horizontal, 16).padding(.bottom, 10)
+                } else if !readingHistory && !last {
+                    VStack(spacing: 5) {
+                        Image(systemName: "chevron.up.2")
+                            .font(.headline.bold()).foregroundStyle(rose)
+                            .offset(y: reduceMotion ? 0 : -6 * pullFraction)
+                        Text(pull >= 56 ? "Отпустите, чтобы продолжить" : "Потяните вверх, чтобы продолжить")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(pull >= 56 ? rose : Color.white)
+                            .multilineTextAlignment(.center)
+                    }.frame(maxWidth: .infinity, minHeight: 64)
+                    .contentShape(Rectangle()).padding(.bottom, 8)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Следующая реплика")
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAction { if !last { advance() } }
+                } else {
+                    Button { proceed(proxy) } label: {
+                        Label(readingHistory ? "К последней реплике" : hint,
+                              systemImage: readingHistory ? "arrow.down" : (done ? "arrow.triangle.branch" : "chevron.up.2"))
                             .font(.subheadline.weight(.medium))
-                    }.padding(.horizontal, 18).frame(minHeight: 50).floating()
-                }.buttonStyle(.plain).disabled(done && !readingHistory).padding(.bottom, 10)
+                            .padding(.horizontal, 18).frame(minHeight: 50).floating()
+                    }.buttonStyle(.plain).padding(.bottom, 10)
+                }
             }
         }
         .background {
@@ -226,9 +350,9 @@ private struct Reader: View {
         else { advance() }
     }
 
-    private func card(_ bubble: Bubble) -> some View {
+    private func card(_ bubble: Bubble, preview: Bool = false) -> some View {
         let entry = scenes[bubble.scene].lines[bubble.line]
-        let active = bubble.scene == scene && bubble.line == line
+        let active = preview || (bubble.scene == scene && bubble.line == line)
         let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
@@ -263,7 +387,7 @@ private struct Reader: View {
                 Text("ДЕМО").font(.caption.bold()).tracking(2).foregroundStyle(rose)
                 Button { toggleMenu() } label: {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("Текущая сцена").font(.caption).foregroundStyle(.secondary)
+                        Text("Текущая глава").font(.caption).foregroundStyle(.secondary)
                         Text(current.name).font(.headline)
                         ProgressView(value: Double(line + 1), total: Double(current.lines.count))
                     }.padding(14).background(rose.opacity(0.13), in: RoundedRectangle(cornerRadius: 16))
@@ -291,7 +415,7 @@ private struct Reader: View {
                 ForEach(scenes.indices, id: \.self) { n in
                     if query.isEmpty || scenes[n].name.localizedCaseInsensitiveContains(query) {
                         Button {
-                            firstSeen = scenes.prefix(n).reduce(0) { $0 + $1.lines.count }; answer = ""; jump(n)
+                            firstSeen = scenes.prefix(n).reduce(0) { $0 + $1.lines.count }; jump(n)
                             panel = nil
                         } label: {
                             HStack {
@@ -299,27 +423,42 @@ private struct Reader: View {
                                 Spacer()
                                 if scene == n { Image(systemName: "checkmark") }
                             }
-                        }
+                        }.disabled(n == 2 && (place < 0 || time < 0))
                     }
                 }
-            }.searchable(text: $query, prompt: "Название сцены")
+            }.searchable(text: $query, prompt: "Название главы")
+        case .branches:
+            List {
+                ForEach(0..<2, id: \.self) { n in
+                    Section("Глава 0\(n + 1) · \(scenes[n].name)") {
+                        NavigationLink {
+                            decision(n)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(prompts[n]).font(.headline)
+                                if answers[n] >= 0 {
+                                    Label(options[n][answers[n]], systemImage: "checkmark").foregroundStyle(rose)
+                                } else { Text(scene > n || (scene == n && last) ? "Нет ответа" : "Впереди") }
+                            }.padding(.vertical, 6)
+                        }.disabled(answers[n] < 0 && (scene < n || (scene == n && !last)))
+                    }
+                }
+            }
         case .progress:
             List {
-                LabeledContent("Сцена", value: "\(scene + 1) из \(scenes.count)")
+                LabeledContent("Глава", value: "\(scene + 1) из \(scenes.count)")
                 LabeledContent("Реплика", value: "\(line + 1) из \(current.lines.count)")
-                if !answer.isEmpty { LabeledContent("Ваш выбор", value: answer) }
             }
         case .guide:
             List {
-                Text("Коснитесь области диалога, чтобы перейти к следующей реплике. Прокрутите вверх, чтобы перечитать диалог. Кнопка внизу вернёт вас к последней реплике. Стрелка вверху отменяет последний шаг.")
-                Text("Во второй сцене выберите английский вопрос с экрана игры и прочитайте перевод. Повторите свой выбор в игре.")
+                Text("Потяните вверх в любом месте экрана и отпустите, чтобы перейти к следующей реплике. Прокрутите вверх, чтобы перечитать диалог. Кнопка внизу вернёт вас к последней реплике. Стрелка вверху отменяет последний шаг.")
+                Text("Нажмите большую кнопку с названием главы, чтобы продолжить. Решения можно изменить в меню «Ветки».")
                 Text("Демо содержит три вымышленные сцены. Позиция сохраняется на устройстве.")
             }
         case .settings:
             Form {
                 Toggle("Крупный текст", isOn: $large)
                 Toggle("Аватары", isOn: $portraits)
-                Button("Начать демо заново") { firstSeen = 0; answer = ""; jump(0); panel = nil }
             }
         }
     }
@@ -330,14 +469,13 @@ private struct Reader: View {
         scene = n
     }
     private func advance() {
-        if done { return }
+        if done { panel = .branches; return }
         if !last { line += 1 }
-        else if scene == 1 { question = true }
+        else if answers[scene] < 0 { question = true }
         else { jump(scene + 1) }
     }
     private func back() {
         guard cursor > start else { return }
-        if scene == 2 && line == 0 { answer = "" }
         if line > 0 { line -= 1 }
         else if scene > 0 {
             scene -= 1
@@ -345,37 +483,4 @@ private struct Reader: View {
         }
     }
 }
-
-private struct QuestionPicker: View {
-    let select: (String) -> Void
-    @Environment(\.dismiss) private var dismiss
-    @State private var query = ""
-    private let prompts = ["Where should we meet?", "When should we leave?"]
-    private let russian = ["Где встретимся?", "Когда отправимся?"]
-    private let options = [["У моста", "На станции"], ["Сейчас", "Утром"]]
-    var body: some View {
-        NavigationStack {
-            List {
-                ForEach(prompts.indices, id: \.self) { n in
-                    if query.isEmpty || prompts[n].localizedCaseInsensitiveContains(query) {
-                        NavigationLink(prompts[n]) {
-                            List {
-                                Section {
-                                    ForEach(options[n], id: \.self) { choice in
-                                        Button(choice) { select(choice) }
-                                    }
-                                } header: { Text(russian[n]).font(.title2).textCase(nil) }
-                            }.navigationTitle("Ваш ответ")
-                        }
-                    }
-                }
-            }.navigationTitle("Вопрос на экране")
-                .searchable(text: $query, prompt: "Поиск на английском")
-                .toolbar { ToolbarItem(placement: .cancellationAction) {
-                    Button("Закрыть") { dismiss() }
-                }}
-        }
-    }
-}
-
 
