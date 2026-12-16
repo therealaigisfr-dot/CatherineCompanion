@@ -3,11 +3,19 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      runner:
+        description: Build host
+        type: choice
+        default: macos-26
+        options:
+          - macos-26
+          - macos-26-intel
 permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
