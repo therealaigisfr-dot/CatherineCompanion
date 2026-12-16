@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 private let portraitsByName = [
     "Винсент": "vincent", "Винсент (кошмар)": "vincent_nightmare",
@@ -9,11 +10,43 @@ private let portraitsByName = [
     "Стив": "steve", "Архангел": "archangel", "Родерик": "roderick", "Астарот": "astaroth"
 ]
 private enum Artwork {
+    static let imported = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Reader.plist")
+    static var pack: [String: Data] = {
+        if let data = try? Data(contentsOf: imported), let decoded = try? decode(data) { return decoded }
+        return [:]
+    }()
+    static func decode(_ data: Data) throws -> [String: Data] {
+        let dict = try PropertyListDecoder().decode([String: Data].self, from: data)
+        guard let raw = dict["Confession/questions.json"],
+              let rows = try? JSONDecoder().decode([BoothQuestion].self, from: raw),
+              rows.count == 96, rows.allSatisfy({ $0.en.count == 3 && $0.ru.count == 3 })
+        else { throw CocoaError(.fileReadCorruptFile) }
+        let required = ["Logo/logo.png","Background/background.png","Confession/bg.webp","Confession/left.webp","Confession/right.webp"] + portraitsByName.values.map { "Icons/" + $0 + ".png" }
+        for name in required {
+            guard let bytes = dict[name], UIImage(data: bytes) != nil else { throw CocoaError(.fileReadCorruptFile) }
+        }
+        return dict
+    }
+    static func install(_ url: URL) throws {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        guard (try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) < 25000000 else { throw CocoaError(.fileReadTooLarge) }
+        let data = try Data(contentsOf: url)
+        let decoded = try decode(data)
+        try FileManager.default.createDirectory(at: imported.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: imported, options: .atomic)
+        pack = decoded
+        images.removeAllObjects()
+        BoothQuestion.all = BoothQuestion.load()
+    }
+    static func bytes(_ name: String) -> Data? {
+        if let data = pack[name] { return data }
+        return try? Data(contentsOf: Bundle.main.bundleURL.appendingPathComponent("Assets/" + name))
+    }
     static let images = NSCache<NSString, UIImage>()
     static func read(_ name: String) -> UIImage? {
         if let image = images.object(forKey: name as NSString) { return image }
-        let url = Bundle.main.bundleURL.appendingPathComponent("Assets/" + name)
-        guard let data = try? Data(contentsOf: url), let image = UIImage(data: data) else { return nil }
+        guard let data = bytes(name), let image = UIImage(data: data) else { return nil }
         images.setObject(image, forKey: name as NSString)
         return image
     }
@@ -21,40 +54,55 @@ private enum Artwork {
 private func art(_ path: String) -> Image {
     if let image = Artwork.read(path + ".png") { return Image(uiImage: image) }
     if path.hasPrefix("Icons/"), let generic = Artwork.read("Icons/generic.png") { return Image(uiImage: generic) }
-    return Image(systemName: path.hasPrefix("Icons/") ? "person.circle.fill" : "moon.stars.fill")
+    return path.hasPrefix("Icons/") ? Image(systemName: "person.circle.fill") : Image(uiImage: UIImage())
+}
+
+private struct AssetImport: View {
+    @State private var choosing = false
+    @State private var error = false
+    @Binding var revision: Int
+    var body: some View {
+        Button("Загрузить ресурсы из файла") { choosing = true }
+            .fileImporter(isPresented: $choosing, allowedContentTypes: [.data]) { result in
+                do {
+                    try Artwork.install(result.get())
+                    revision += 1
+                } catch { self.error = true }
+            }
+            .alert("Не удалось загрузить ресурсы", isPresented: $error) {
+                Button("ОК", role: .cancel) {}
+            } message: { Text("Выберите файл CatherineAssets.plist.") }
+    }
 }
 
 private struct ArrivalMotion: ViewModifier {
     let mine: Bool
     let enabled: Bool
-    @Environment(\.accessibilityReduceMotion) private var reduce
+    let reduce: Bool
     @State private var shown = false
     func body(content: Content) -> some View {
-        let entering = enabled && !shown && !reduce
+        let entering = enabled && !shown
         return content
             .opacity(entering ? 0 : 1)
-            .scaleEffect(entering ? 0.86 : 1, anchor: mine ? .bottomTrailing : .bottomLeading)
-            .offset(x: entering ? (mine ? 20 : -20) : 0, y: entering ? 56 : 0)
-            .onAppear {
-                guard enabled, !reduce else { shown = true; return }
-                DispatchQueue.main.async {
-                    withAnimation(.spring(response: 0.47, dampingFraction: 0.66)) { shown = true }
+            .scaleEffect(entering && !reduce ? 0.86 : 1, anchor: mine ? .bottomTrailing : .bottomLeading)
+            .offset(x: entering && !reduce ? (mine ? 20 : -20) : 0, y: entering && !reduce ? 56 : 0)
+            .task {
+                guard enabled else { shown = true; return }
+                do { try await Task.sleep(nanoseconds: 32_000_000) } catch { return }
+                withAnimation(reduce ? .easeOut(duration: 0.36) : .spring(response: 0.52, dampingFraction: 0.64)) {
+                    shown = true
                 }
             }
     }
 }
 
-private struct ReaderButton: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduce
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .foregroundStyle(.white)
-            .frame(width: 50, height: 50)
-            .background(.regularMaterial, in: Circle())
-            .contentShape(Rectangle())
-            .opacity(configuration.isPressed ? 0.56 : 1)
-            .scaleEffect(configuration.isPressed && !reduce ? 0.9 : 1)
-            .animation(reduce ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
+private extension View {
+    @ViewBuilder func readerControls() -> some View {
+        if #available(iOS 26.0, *) {
+            self.buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.large).tint(.white)
+        } else {
+            self.buttonStyle(.bordered).controlSize(.large).tint(.white)
+        }
     }
 }
 
@@ -167,7 +215,10 @@ private struct Reader: View {
     @State private var readingHistory = false
     private var cursor: Int { scenes.prefix(scene).reduce(line) { $0 + $1.lines.count } }
     private var start: Int { min(max(0, firstSeen), cursor) }
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceMotion) private var systemReduce
+    @AppStorage("reader.fullMotion") private var fullMotion = false
+    @State private var revision = 0
+    private var reduceMotion: Bool { systemReduce && !fullMotion }
     @Environment(\.accessibilityReduceTransparency) private var opaque
     @AppStorage("demo.scene") private var scene = 0
     @AppStorage("demo.line") private var line = 0
@@ -203,12 +254,16 @@ private struct Reader: View {
                 }
             }
             .accessibilityHidden(menu)
-            if menu {
-                Color.black.opacity(0.5).ignoresSafeArea().onTapGesture { toggleMenu() }.zIndex(2)
-                    .accessibilityHidden(true)
-                sidebar.zIndex(3).transition(reduceMotion ? .opacity : .move(edge: .leading))
-            }
+            Color.black.opacity(menu ? 0.5 : 0).ignoresSafeArea()
+                .animation(.easeInOut(duration: 0.3), value: menu)
+                .onTapGesture { toggleMenu() }.allowsHitTesting(menu).accessibilityHidden(true).zIndex(2)
+            sidebar
+                .offset(x: menu || reduceMotion ? 0 : -390)
+                .opacity(menu ? 1 : 0)
+                .animation(reduceMotion ? .easeInOut(duration: 0.35) : .spring(response: 0.48, dampingFraction: 0.82), value: menu)
+                .allowsHitTesting(menu).accessibilityHidden(!menu).zIndex(3)
         }
+        .id(revision)
         .tint(rose)
         .fullScreenCover(isPresented: $boothOpen) { Confessional() }
         .sheet(item: $panel) { item in
@@ -328,7 +383,7 @@ private struct Reader: View {
     private func header(_ proxy: ScrollViewProxy) -> some View {
         HStack(spacing: 0) {
             Button { toggleMenu() } label: {
-                Image(systemName: "line.3.horizontal").font(.title3.bold())
+                Image(systemName: "line.3.horizontal").font(.title3.bold()).frame(width: 26, height: 26).contentShape(Rectangle())
             }.accessibilityLabel("Меню")
             VStack(spacing: 2) {
                 Text("ГЛАВА 0\(scene + 1) / 03").font(.caption2.bold()).tracking(1.3).foregroundStyle(rose)
@@ -336,9 +391,9 @@ private struct Reader: View {
             }.frame(maxWidth: .infinity, minHeight: 50)
              .contentShape(Rectangle()).onTapGesture { surfaceTap(proxy) }
             Button { back() } label: {
-                Image(systemName: "arrow.uturn.backward").font(.title3.bold())
+                Image(systemName: "arrow.uturn.backward").font(.title3.bold()).frame(width: 26, height: 26).contentShape(Rectangle())
             }.opacity(cursor == start ? 0.32 : 1).disabled(cursor == start).accessibilityLabel("Предыдущая реплика")
-        }.buttonStyle(ReaderButton()).padding(.horizontal, 16).padding(.vertical, 4).zIndex(1)
+        }.readerControls().padding(.horizontal, 16).padding(.vertical, 4).zIndex(1)
     }
 
     private var reader: some View {
@@ -502,7 +557,7 @@ private struct Reader: View {
         .padding(mine ? .leading : .trailing, 42)
         .frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
         .accessibilityElement(children: .contain)
-        .modifier(ArrivalMotion(mine: mine, enabled: active && !preview))
+        .modifier(ArrivalMotion(mine: mine, enabled: active && !preview, reduce: reduceMotion))
     }
 
     private var sidebar: some View {
@@ -515,7 +570,11 @@ private struct Reader: View {
                         Image(systemName: "xmark").frame(width: 44, height: 44)
                     }.accessibilityLabel("Закрыть меню")
                 }
-                Text("ДЕМО · 0.1.8").font(.caption.bold()).tracking(2).foregroundStyle(rose)
+                if Artwork.read("Logo/logo.png") == nil {
+                    Text("Ресурсы отсутствуют").font(.headline)
+                    AssetImport(revision: $revision)
+                }
+                Text("ДЕМО · 0.1.9").font(.caption.bold()).tracking(2).foregroundStyle(rose)
                 Button { toggleMenu() } label: {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Текущая глава").font(.caption).foregroundStyle(.secondary)
@@ -584,7 +643,12 @@ private struct Reader: View {
                 }
                 Toggle("Крупный текст", isOn: $large)
                 Toggle("Аватары", isOn: $portraits)
-                Section("Версия 0.1.8") {
+                Section("Анимация") {
+                    Toggle("Полные анимации", isOn: $fullMotion)
+                    Text(systemReduce && !fullMotion ? "Включено уменьшение движения iOS. Меню и реплики плавно появляются." : "Меню выезжает сбоку, а реплики появляются с отскоком.").font(.footnote)
+                }
+                Section("Версия 0.1.9") {
+                    AssetImport(revision: $revision)
                     LabeledContent("Фон", value: Artwork.read("Background/background.png") == nil ? "Нет" : "Загружен")
                     LabeledContent("Портреты", value: String(Set(portraitsByName.values).filter { Artwork.read("Icons/" + $0 + ".png") != nil }.count))
                     LabeledContent("Вопросы", value: String(BoothQuestion.all.count))
@@ -593,7 +657,7 @@ private struct Reader: View {
         }
     }
 
-    private func toggleMenu() { withAnimation(motion) { menu.toggle() } }
+    private func toggleMenu() { menu.toggle() }
     private func jump(_ n: Int) {
         line = 0
         scene = n
@@ -618,11 +682,11 @@ private struct Reader: View {
 private struct BoothQuestion: Decodable, Identifiable {
     let id: Int
     let en, ru: [String]
-    static let folder = Bundle.main.bundleURL.appendingPathComponent("Assets/Confession")
-    static let all: [BoothQuestion] = {
-        guard let data = try? Data(contentsOf: folder.appendingPathComponent("questions.json")) else { return [] }
+    static var all = load()
+    static func load() -> [BoothQuestion] {
+        guard let data = Artwork.bytes("Confession/questions.json") else { return [] }
         return ((try? JSONDecoder().decode([BoothQuestion].self, from: data)) ?? []).filter { $0.en.count == 3 && $0.ru.count == 3 }
-    }()
+    }
     static func image(_ name: String) -> Image {
         Image(uiImage: Artwork.read("Confession/" + name + ".webp") ?? UIImage())
     }
@@ -630,7 +694,9 @@ private struct BoothQuestion: Decodable, Identifiable {
 
 private struct Confessional: View {
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.accessibilityReduceMotion) private var reduce
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @AppStorage("reader.fullMotion") private var fullMotion = false
+    private var reduce: Bool { reduced && !fullMotion }
     @AppStorage("booth.id") private var number = 3
     @AppStorage("booth.english") private var english = false
     @State private var searching = false
