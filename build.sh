@@ -11,7 +11,9 @@ precondition(cues.count == 2 && cues[0].start == 0 && cues[0].text == "Тест\
 precondition(abs(cues[1].start - 3) < 0.00001 && cues[0].end < cues[1].start)
 precondition((try? TimedLine.parse("1\n00:00:02,000 --> 00:00:01,500\nOops")) == nil)
 precondition(TimedLine.demo.last?.end == 26)
-print("Cue timing checks passed")
+private let named = try TimedLine.parse("1\n00:00:00,000 --> 00:00:01,000\n[Рин] Привет!\n\n2\n00:00:01,000 --> 00:00:02,000\nВинсент: Да.")
+precondition(named.map(\.speaker) == ["Рин","Винсент"] && named[0].text == "Привет!" && cues[0].speaker.isEmpty)
+print("Cue timing and speaker checks passed")
 TEST
 xcrun --sdk macosx swift "$check/test.swift"
 app=Payload/Companion.app
@@ -27,7 +29,7 @@ xcrun --sdk iphoneos swiftc -parse-as-library -target arm64-apple-ios16.0 -sdk "
 python3 - <<'PY'
 import plistlib
 with open('Payload/Companion.app/Info.plist','wb') as f:
-    plistlib.dump(dict(CFBundleIdentifier='app.catherinecompanion.reader',CFBundleName='Companion',CFBundleExecutable='Companion',CFBundlePackageType='APPL',CFBundleIcons={'CFBundlePrimaryIcon':{'CFBundleIconFiles':['Icon120','Icon180']}}, **{'CFBundleIcons~ipad':{'CFBundlePrimaryIcon':{'CFBundleIconFiles':['Icon152','Icon167']}}},CFBundleVersion='13',CFBundleShortVersionString='0.1.11',CFBundleInfoDictionaryVersion='6.0',CFBundleSupportedPlatforms=['iPhoneOS'],UIDeviceFamily=[1,2],MinimumOSVersion='16.0',LSRequiresIPhoneOS=True,UILaunchScreen={},UISupportedInterfaceOrientations=['UIInterfaceOrientation'+x for x in ('Portrait','LandscapeLeft','LandscapeRight','PortraitUpsideDown')]), f)
+    plistlib.dump(dict(CFBundleIdentifier='app.catherinecompanion.reader',CFBundleName='Companion',CFBundleExecutable='Companion',CFBundlePackageType='APPL',CFBundleIcons={'CFBundlePrimaryIcon':{'CFBundleIconFiles':['Icon120','Icon180']}}, **{'CFBundleIcons~ipad':{'CFBundlePrimaryIcon':{'CFBundleIconFiles':['Icon152','Icon167']}}},CFBundleVersion='14',CFBundleShortVersionString='0.2.0',CFBundleInfoDictionaryVersion='6.0',CFBundleSupportedPlatforms=['iPhoneOS'],UIDeviceFamily=[1,2],MinimumOSVersion='16.0',LSRequiresIPhoneOS=True,UILaunchScreen={},UISupportedInterfaceOrientations=['UIInterfaceOrientation'+x for x in ('Portrait','LandscapeLeft','LandscapeRight','PortraitUpsideDown')]), f)
 PY
 plutil -lint "$app/Info.plist"
 lipo "$app/Companion" -verify_arch arm64
