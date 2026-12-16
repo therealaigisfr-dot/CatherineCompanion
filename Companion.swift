@@ -138,6 +138,7 @@ private struct Reader: View {
     @AppStorage("largeText") private var large = false
     @AppStorage("portraits") private var portraits = true
     @State private var menu = false
+    @State private var boothOpen = false
     @State private var panel: Panel?
     @AppStorage("reader.swipe") private var swipe = false
     @State private var query = ""
@@ -172,6 +173,7 @@ private struct Reader: View {
             }
         }
         .tint(rose)
+        .fullScreenCover(isPresented: $boothOpen) { Confessional() }
         .sheet(item: $panel) { item in
             NavigationStack {
                 details(item)
@@ -482,6 +484,9 @@ private struct Reader: View {
                         ProgressView(value: Double(line + 1), total: Double(current.lines.count))
                     }.padding(14).background(rose.opacity(0.13), in: RoundedRectangle(cornerRadius: 16))
                 }.padding(.vertical, 14)
+                Button { menu = false; boothOpen = true } label: {
+                    Label("Исповедальня", systemImage: "questionmark.circle").frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
+                }
                 ForEach(Panel.allCases) { item in
                     Button {
                         query = ""
@@ -565,3 +570,130 @@ private struct Reader: View {
     }
 }
 
+
+private struct BoothQuestion: Decodable, Identifiable {
+    let id: Int
+    let en, ru: [String]
+    static let folder = Bundle.main.bundleURL.appendingPathComponent("Assets/Confession")
+    static let all: [BoothQuestion] = {
+        guard let data = try? Data(contentsOf: folder.appendingPathComponent("questions.json")) else { return [] }
+        return ((try? JSONDecoder().decode([BoothQuestion].self, from: data)) ?? []).filter { $0.en.count == 3 && $0.ru.count == 3 }
+    }()
+    static func image(_ name: String) -> Image {
+        Image(uiImage: UIImage(contentsOfFile: folder.appendingPathComponent(name + ".webp").path) ?? UIImage())
+    }
+}
+
+private struct Confessional: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduce
+    @AppStorage("booth.id") private var number = 3
+    @AppStorage("booth.english") private var english = false
+    @State private var searching = false
+    @State private var search = ""
+    @State private var answers = UserDefaults.standard.dictionary(forKey: "booth.answers") as? [String:Int] ?? [:]
+    @State private var flips = UserDefaults.standard.stringArray(forKey: "booth.flips") ?? []
+    @GestureState private var drag: CGSize = .zero
+    private var key: String { String(number) }
+    private var q: BoothQuestion? { BoothQuestion.all.first { $0.id == number } }
+    private var words: [String] { (english ? q?.en : q?.ru) ?? ["Нет данных", "", ""] }
+    private func save(_ index: Int) {
+        answers[key] = index
+        UserDefaults.standard.set(answers, forKey: "booth.answers")
+        UISelectionFeedbackGenerator().selectionChanged()
+    }
+    private var picker: some View {
+        NavigationStack {
+            List(BoothQuestion.all.filter { row in
+                search.isEmpty || [row.en[0],row.ru[0],String(row.id)].contains { $0.localizedCaseInsensitiveContains(search) }
+            }) { row in
+                Button {
+                    number = row.id
+                    searching = false
+                } label: {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(row.en[0])
+                        Text("№ \(row.id) · " + row.ru[0]).font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    if answers[String(row.id)] != nil { Image(systemName: "checkmark") }
+                }.foregroundStyle(.primary)
+            }.navigationTitle("Исповедальня")
+            .searchable(text: $search, prompt: "Поиск на английском или русском")
+            .toolbar { Button("Закрыть") { searching = false } }
+        }
+    }
+    private var controls: some View {
+        HStack {
+            Button { dismiss() } label: { Image(systemName: "chevron.left") }.accessibilityLabel("К диалогу")
+            Spacer()
+            Button { search = ""; searching = true } label: { Image(systemName: "list.bullet") }.accessibilityLabel("Список вопросов")
+            Spacer()
+            Button(english ? "RU" : "EN") { english.toggle() }
+            Spacer()
+            Button {
+                if flips.contains(key) { flips.removeAll { $0 == key } } else { flips.append(key) }
+                UserDefaults.standard.set(flips, forKey: "booth.flips")
+            } label: { Image(systemName: "arrow.left.arrow.right") }.accessibilityLabel("Поменять ответы местами")
+        }.font(.headline).buttonStyle(.borderless).tint(.white).padding(.horizontal,20).frame(maxWidth: 640, minHeight: 44)
+    }
+    private func rope(_ side: Int, _ w: CGFloat, _ h: CGFloat, _ threshold: CGFloat) -> some View {
+        let index = flips.contains(key) ? 1-side : side
+        let active = drag.width == CGFloat(side+1)
+        let down = active ? min(threshold * 1.3, drag.height) : 0
+        let lit = (active && down >= threshold) || answers[key] == index
+        let x = w * (side == 0 ? 0.14 : 0.86)
+        return ZStack(alignment: .topLeading) {
+            Rectangle().fill(Color(red: 0.36, green: 0.29, blue: 0.07))
+                .frame(width: w * 0.025, height: down + 4).position(x: x, y: down/2)
+            BoothQuestion.image(side == 0 ? "left" : "right").resizable()
+                .frame(width: w * 0.326, height: h * 0.76)
+                .brightness(lit ? 0.15 : 0).shadow(color: lit ? .yellow.opacity(0.4) : .clear, radius: 8)
+                .position(x: x, y: h * 0.37 + down)
+            Text(words[index+1]).font(.system(size: min(w * 0.054, h * 0.028), weight: .bold, design: .monospaced)).italic()
+                .foregroundStyle(lit ? Color.yellow : Color.white).shadow(radius: 3)
+                .frame(width: w * 0.30, height: h * 0.17).position(x: w * (side == 0 ? 0.31 : 0.69), y: h * 0.37)
+        }.frame(width: w, height: h).allowsHitTesting(false)
+        .animation(reduce || active ? nil : .spring(response: 0.4, dampingFraction: 0.6), value: down)
+    }
+    private func stage(_ w: CGFloat, _ h: CGFloat) -> some View {
+        let threshold = min(98, max(40, h * 0.102))
+        let hint = answers[key] == nil ? (english ? "Pull one down\nto choose" : "Потяните за верёвку,\nчтобы выбрать") : (english ? "Answer saved" : "Ответ сохранён")
+        return ZStack {
+            rope(0,w,h,threshold)
+            rope(1,w,h,threshold)
+            ForEach(0..<2, id: \.self) { side in
+                let index = flips.contains(key) ? 1-side : side
+                Color.clear.frame(width: w * 0.46, height: h * 0.52).contentShape(Rectangle())
+                    .position(x: w * (side == 0 ? 0.23 : 0.77), y: h * 0.54)
+                    .accessibilityElement().accessibilityLabel(words[index+1]).accessibilityAddTraits(.isButton)
+                    .accessibilityAction { save(index) }
+            }
+            Button { search = ""; searching = true } label: {
+                Text(words[0]).font(.system(size: min(w * 0.079,h * 0.04), weight: .bold, design: .monospaced)).italic()
+                    .foregroundStyle(Color(red: 1,green: 0,blue: 0.41)).frame(width: w * 0.64, height: h * 0.19)
+            }.position(x: w/2,y: h * 0.19)
+            Text(drag.height >= threshold ? (english ? "Release" : "Отпустите") : hint)
+                .font(.system(size: min(w * 0.076,h * 0.038),weight: .bold,design: .monospaced))
+                .shadow(color: .black,radius: 2).shadow(color: .black,radius: 2)
+                .frame(width: w * 0.88,height: h * 0.12).position(x: w/2,y: h * 0.89)
+        }.frame(width: w,height: h).contentShape(Rectangle())
+        .simultaneousGesture(DragGesture(minimumDistance: 5).updating($drag) { value,state,_ in
+            state = CGSize(width: value.startLocation.x < w/2 ? 1 : 2, height: max(0,value.translation.height))
+        }.onEnded { value in
+            guard value.translation.height >= threshold, q != nil else { return }
+            let side = value.startLocation.x < w/2 ? 0 : 1
+            save(flips.contains(key) ? 1-side : side)
+        })
+        .multilineTextAlignment(.center).minimumScaleFactor(0.32).foregroundStyle(.white)
+    }
+    var body: some View {
+        GeometryReader { geo in
+            let h = geo.size.height
+            ZStack {
+                BoothQuestion.image("bg").resizable().scaledToFill().frame(width: geo.size.width,height: h).clipped()
+                LinearGradient(stops: [.init(color: .black,location: 0.23),.init(color: .black.opacity(0.88),location: 0.37),.init(color: .clear,location: 1)],startPoint: .top,endPoint: .bottom)
+                stage(min(geo.size.width,h * 0.76),h)
+            }
+        }.ignoresSafeArea().overlay(alignment: .top) { controls }.sheet(isPresented: $searching) { picker }
+    }
+}
