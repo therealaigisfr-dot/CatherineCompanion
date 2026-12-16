@@ -21,7 +21,7 @@ private enum Artwork {
               let rows = try? JSONDecoder().decode([BoothQuestion].self, from: raw),
               rows.count == 96, rows.allSatisfy({ $0.en.count == 3 && $0.ru.count == 3 })
         else { throw CocoaError(.fileReadCorruptFile) }
-        let required = ["Logo/logo.png","Background/background.png","Confession/bg.webp","Confession/left.webp","Confession/right.webp"] + portraitsByName.values.map { "Icons/" + $0 + ".png" }
+        let required = ["Logo/logo.png","Background/background.png","Confession/bg.webp","Confession/left.webp","Confession/right.webp","Icons/generic.png"]
         for name in required {
             guard let bytes = dict[name], UIImage(data: bytes) != nil else { throw CocoaError(.fileReadCorruptFile) }
         }
@@ -173,6 +173,11 @@ private let transcript = template.indices.flatMap { chapter in
     template[chapter].lines.indices.map { Bubble(scene: chapter, line: $0) }
 }
 
+private struct FooterHeight: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
 private struct BottomEdge: PreferenceKey {
     static let defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
@@ -212,6 +217,7 @@ private struct Reader: View {
             }
     }
 
+    @State private var footerHeight: CGFloat = 64
     @State private var readingHistory = false
     private var cursor: Int { scenes.prefix(scene).reduce(line) { $0 + $1.lines.count } }
     private var start: Int { min(max(0, firstSeen), cursor) }
@@ -265,7 +271,7 @@ private struct Reader: View {
         }
         .id(revision)
         .tint(rose)
-        .fullScreenCover(isPresented: $boothOpen) { Confessional() }
+        .fullScreenCover(isPresented: $boothOpen) { Confessional(isOpen: $boothOpen) }
         .sheet(item: $panel) { item in
             NavigationStack {
                 details(item)
@@ -376,8 +382,8 @@ private struct Reader: View {
 
     private func surfaceTap(_ proxy: ScrollViewProxy) {
         guard !swipe, !menu, panel == nil else { return }
-        if readingHistory { reveal(proxy, animated: true) }
-        else if !last { advance() }
+        if !last { advance() }
+        else if readingHistory { reveal(proxy, animated: true) }
     }
 
     private func header(_ proxy: ScrollViewProxy) -> some View {
@@ -396,11 +402,66 @@ private struct Reader: View {
         }.readerControls().padding(.horizontal, 16).padding(.vertical, 4).zIndex(1)
     }
 
+    @ViewBuilder private func footer(_ proxy: ScrollViewProxy) -> some View {
+                if last && !done && answers[scene] < 0 {
+                    Text("Выберите ответ под вопросом").font(.subheadline)
+                        .padding(14).floating().padding(.bottom, 10)
+                } else if last && !done {
+                    Button { advance() } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Следующая глава · 0\(scene + 2)")
+                                    .font(.subheadline.bold()).textCase(.uppercase)
+                                Text(scenes[scene + 1].name)
+                                    .font(.title2.bold())
+                            }
+                            Spacer()
+                            Image(systemName: "arrow.right").font(.title2.bold())
+                        }.multilineTextAlignment(.leading).foregroundStyle(ink)
+                         .padding(.horizontal, 22).padding(.vertical, 14)
+                         .frame(maxWidth: 620, minHeight: 80)
+                         .background(rose.gradient, in: RoundedRectangle(cornerRadius: 25))
+                    }.buttonStyle(.plain).padding(.horizontal, 16).padding(.bottom, 10)
+                } else if swipe && !last {
+                    VStack(spacing: 5) {
+                        Image(systemName: "chevron.up.2")
+                            .font(.headline.bold()).foregroundStyle(rose)
+                            .offset(y: reduceMotion ? 0 : -6 * pullFraction)
+                        Text(pull >= 56 ? "Отпустите, чтобы продолжить" : "Потяните вверх, чтобы продолжить")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(pull >= 56 ? rose : Color.white)
+                            .multilineTextAlignment(.center)
+                    }.frame(maxWidth: .infinity, minHeight: 64)
+                    .contentShape(Rectangle()).padding(.bottom, 8)
+                    .accessibilityElement(children: .ignore)
+                    .simultaneousGesture(pullGesture)
+                    .accessibilityLabel("Следующая реплика")
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAction { if !last { advance() } }
+                } else if !last {
+                    Text("Коснитесь экрана, чтобы продолжить")
+                        .font(.subheadline.weight(.medium)).shadow(radius: 4)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity, minHeight: 58)
+                        .contentShape(Rectangle())
+                        .onTapGesture { surfaceTap(proxy) }
+                        .accessibilityAction { surfaceTap(proxy) }
+                } else {
+                    Button { proceed(proxy) } label: {
+                        Label(hint, systemImage: "arrow.triangle.branch")
+                            .font(.subheadline.weight(.medium))
+                            .padding(.horizontal, 18).frame(minHeight: 50).floating()
+                    }.buttonStyle(.plain).padding(.bottom, 10)
+                }
+    }
+
     private var reader: some View {
         ScrollViewReader { proxy in
-            VStack(spacing: 0) {
+            ZStack(alignment: .bottom) {
                 GeometryReader { bounds in
+                    let bottom = footerHeight + bounds.safeAreaInsets.bottom
                     ScrollView {
+                        VStack(spacing: 0) {
                         VStack(spacing: 14) {
                             ForEach(transcript[start...cursor]) { bubble in
                                 VStack(spacing: 12) {
@@ -417,7 +478,9 @@ private struct Reader: View {
                         }
                         .padding(.horizontal, 18).padding(.vertical, 12)
                         .frame(maxWidth: 660)
-                        .frame(maxWidth: .infinity, minHeight: bounds.size.height, alignment: .top)
+                        .frame(maxWidth: .infinity, minHeight: max(0, bounds.size.height - footerHeight), alignment: .top)
+                        Color.clear.frame(height: bottom).id("reader-end")
+                        }
                         .background(GeometryReader { box in
                             Color.clear.preference(key: BottomEdge.self,
                                 value: box.frame(in: .named("reader")).maxY)
@@ -432,66 +495,34 @@ private struct Reader: View {
                                 .padding(.horizontal, 18).frame(maxWidth: 660)
                                 .opacity(Double(min(1, pullFraction * 1.6)))
                                 .scaleEffect(reduceMotion ? 1 : 0.95 + 0.05 * pullFraction, anchor: .bottom)
-                                .offset(y: reduceMotion ? 0 : 140 * (1 - pullFraction) - 8)
+                                .offset(y: reduceMotion ? 0 : 140 * (1 - pullFraction) - bottom - 8)
                                 .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
                                 .allowsHitTesting(false).accessibilityHidden(true)
                         }
-                    }.clipped()
+                    }
                     .simultaneousGesture(pullGesture, including: swipe ? .all : .subviews)
                     .coordinateSpace(name: "reader")
                     .onPreferenceChange(BottomEdge.self) { edge in
-                        readingHistory = edge > bounds.size.height + 40
+                        readingHistory = edge > bounds.size.height + bounds.safeAreaInsets.bottom + 40
                     }
                     .onAppear { reveal(proxy, animated: false) }
                     .onChange(of: cursor) { _ in reveal(proxy, animated: true) }
+                    .onChange(of: bottom) { _ in reveal(proxy, animated: true) }
+                    .onChange(of: large) { _ in if !readingHistory { reveal(proxy, animated: false) } }
+                    .ignoresSafeArea(.container, edges: .bottom)
                 }
-                if last && !done && !readingHistory && answers[scene] < 0 {
-                    Text("Выберите ответ под вопросом").font(.subheadline)
-                        .padding(14).floating().padding(.bottom, 10)
-                } else if last && !done && !readingHistory {
-                    Button { advance() } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("Следующая глава · 0\(scene + 2)")
-                                    .font(.subheadline.bold()).textCase(.uppercase)
-                                Text(scenes[scene + 1].name)
-                                    .font(.title2.bold())
-                            }
-                            Spacer()
-                            Image(systemName: "arrow.right").font(.title2.bold())
-                        }.multilineTextAlignment(.leading).foregroundStyle(ink)
-                         .padding(.horizontal, 22).padding(.vertical, 14)
-                         .frame(maxWidth: 620, minHeight: 80)
-                         .background(rose.gradient, in: RoundedRectangle(cornerRadius: 25))
-                    }.buttonStyle(.plain).padding(.horizontal, 16).padding(.bottom, 10)
-                } else if swipe && !readingHistory && !last {
-                    VStack(spacing: 5) {
-                        Image(systemName: "chevron.up.2")
-                            .font(.headline.bold()).foregroundStyle(rose)
-                            .offset(y: reduceMotion ? 0 : -6 * pullFraction)
-                        Text(pull >= 56 ? "Отпустите, чтобы продолжить" : "Потяните вверх, чтобы продолжить")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(pull >= 56 ? rose : Color.white)
-                            .multilineTextAlignment(.center)
-                    }.frame(maxWidth: .infinity, minHeight: 64)
-                    .contentShape(Rectangle()).padding(.bottom, 8)
-                    .accessibilityElement(children: .ignore)
-                    .simultaneousGesture(pullGesture)
-                    .accessibilityLabel("Следующая реплика")
-                    .accessibilityAddTraits(.isButton)
-                    .accessibilityAction { if !last { advance() } }
-                } else if !readingHistory && !last {
-                    Text("Коснитесь экрана, чтобы продолжить")
-                        .font(.subheadline.weight(.medium)).shadow(radius: 4)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: .infinity, minHeight: 58)
-                        .contentShape(Rectangle())
-                        .onTapGesture { surfaceTap(proxy) }
-                        .accessibilityAction { surfaceTap(proxy) }
-                } else {
-                    Button { proceed(proxy) } label: {
-                        Label(readingHistory ? "К последней реплике" : hint,
-                              systemImage: readingHistory ? "arrow.down" : (done ? "arrow.triangle.branch" : "hand.tap"))
+                footer(proxy)
+                    .background(GeometryReader { box in
+                        Color.clear.preference(key: FooterHeight.self, value: box.size.height)
+                    })
+                    .onPreferenceChange(FooterHeight.self) { size in
+                        if size > 0 && abs(size - footerHeight) > 0.5 { footerHeight = size }
+                    }
+                    .opacity(readingHistory ? 0 : 1)
+                    .allowsHitTesting(!readingHistory).accessibilityHidden(readingHistory)
+                if readingHistory {
+                    Button { reveal(proxy, animated: true) } label: {
+                        Label("К последней реплике", systemImage: "arrow.down")
                             .font(.subheadline.weight(.medium))
                             .padding(.horizontal, 18).frame(minHeight: 50).floating()
                     }.buttonStyle(.plain).padding(.bottom, 10)
@@ -513,7 +544,7 @@ private struct Reader: View {
     }
 
     private func reveal(_ proxy: ScrollViewProxy, animated: Bool) {
-        let id = transcript[cursor].id
+        let id = "reader-end"
         DispatchQueue.main.async {
             withAnimation(animated ? motion : nil) { proxy.scrollTo(id, anchor: .bottom) }
         }
@@ -574,7 +605,7 @@ private struct Reader: View {
                     Text("Ресурсы отсутствуют").font(.headline)
                     AssetImport(revision: $revision)
                 }
-                Text("ДЕМО · 0.1.9").font(.caption.bold()).tracking(2).foregroundStyle(rose)
+                Text("ДЕМО · 0.1.10").font(.caption.bold()).tracking(2).foregroundStyle(rose)
                 Button { toggleMenu() } label: {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Текущая глава").font(.caption).foregroundStyle(.secondary)
@@ -647,7 +678,7 @@ private struct Reader: View {
                     Toggle("Полные анимации", isOn: $fullMotion)
                     Text(systemReduce && !fullMotion ? "Включено уменьшение движения iOS. Меню и реплики плавно появляются." : "Меню выезжает сбоку, а реплики появляются с отскоком.").font(.footnote)
                 }
-                Section("Версия 0.1.9") {
+                Section("Версия 0.1.10") {
                     AssetImport(revision: $revision)
                     LabeledContent("Фон", value: Artwork.read("Background/background.png") == nil ? "Нет" : "Загружен")
                     LabeledContent("Портреты", value: String(Set(portraitsByName.values).filter { Artwork.read("Icons/" + $0 + ".png") != nil }.count))
@@ -693,7 +724,7 @@ private struct BoothQuestion: Decodable, Identifiable {
 }
 
 private struct Confessional: View {
-    @Environment(\.dismiss) private var dismiss
+    @Binding var isOpen: Bool
     @Environment(\.accessibilityReduceMotion) private var reduced
     @AppStorage("reader.fullMotion") private var fullMotion = false
     private var reduce: Bool { reduced && !fullMotion }
@@ -734,16 +765,16 @@ private struct Confessional: View {
     }
     private var controls: some View {
         HStack {
-            Button { dismiss() } label: { Image(systemName: "chevron.left") }.accessibilityLabel("К диалогу")
+            Button { isOpen = false } label: { Image(systemName: "chevron.left").frame(width: 48, height: 48).contentShape(Rectangle()) }.accessibilityLabel("К диалогу")
             Spacer()
-            Button { search = ""; searching = true } label: { Image(systemName: "list.bullet") }.accessibilityLabel("Список вопросов")
+            Button { search = ""; searching = true } label: { Image(systemName: "list.bullet").frame(width: 46,height: 46).contentShape(Rectangle()) }.accessibilityLabel("Список вопросов")
             Spacer()
-            Button(english ? "RU" : "EN") { english.toggle() }
+            Button { english.toggle() } label: { Text(english ? "RU" : "EN").frame(width: 46,height: 46).contentShape(Rectangle()) }
             Spacer()
             Button {
                 if flips.contains(key) { flips.removeAll { $0 == key } } else { flips.append(key) }
                 UserDefaults.standard.set(flips, forKey: "booth.flips")
-            } label: { Image(systemName: "arrow.left.arrow.right") }.accessibilityLabel("Поменять ответы местами")
+            } label: { Image(systemName: "arrow.left.arrow.right").frame(width: 46,height: 46).contentShape(Rectangle()) }.accessibilityLabel("Поменять ответы местами")
         }.font(.headline).buttonStyle(.borderless).tint(.white).padding(.horizontal,20).frame(maxWidth: 640, minHeight: 44)
     }
     private func rope(_ side: Int, _ w: CGFloat, _ h: CGFloat, _ threshold: CGFloat) -> some View {
@@ -797,13 +828,18 @@ private struct Confessional: View {
         .multilineTextAlignment(.center).minimumScaleFactor(0.32).foregroundStyle(.white)
     }
     var body: some View {
-        GeometryReader { geo in
+        ZStack(alignment: .top) {
+            GeometryReader { geo in
             let h = geo.size.height
             ZStack {
                 BoothQuestion.image("bg").resizable().scaledToFill().frame(width: geo.size.width,height: h).clipped()
                 LinearGradient(stops: [.init(color: .black,location: 0.23),.init(color: .black.opacity(0.88),location: 0.37),.init(color: .clear,location: 1)],startPoint: .top,endPoint: .bottom)
                 stage(min(geo.size.width,h * 0.76),h)
             }
-        }.ignoresSafeArea().overlay(alignment: .top) { controls }.sheet(isPresented: $searching) { picker }
+            }.ignoresSafeArea()
+            controls.padding(.top, 2).zIndex(2)
+        }
+        .accessibilityAction(.escape) { isOpen = false }
+        .sheet(isPresented: $searching) { picker }
     }
 }
