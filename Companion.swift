@@ -8,10 +8,54 @@ private let portraitsByName = [
     "Эрика": "erica", "Босс": "boss", "Мэттон": "mutton", "Триша": "trisha",
     "Стив": "steve", "Архангел": "archangel", "Родерик": "roderick", "Астарот": "astaroth"
 ]
+private enum Artwork {
+    static let images = NSCache<NSString, UIImage>()
+    static func read(_ name: String) -> UIImage? {
+        if let image = images.object(forKey: name as NSString) { return image }
+        let url = Bundle.main.bundleURL.appendingPathComponent("Assets/" + name)
+        guard let data = try? Data(contentsOf: url), let image = UIImage(data: data) else { return nil }
+        images.setObject(image, forKey: name as NSString)
+        return image
+    }
+}
 private func art(_ path: String) -> Image {
-    let full = "Assets/" + path + ".png"
-    if let image = UIImage(named: full) { return Image(uiImage: image) }
-    return Image(uiImage: UIImage(named: "Assets/Icons/generic.png") ?? UIImage())
+    if let image = Artwork.read(path + ".png") { return Image(uiImage: image) }
+    if path.hasPrefix("Icons/"), let generic = Artwork.read("Icons/generic.png") { return Image(uiImage: generic) }
+    return Image(systemName: path.hasPrefix("Icons/") ? "person.circle.fill" : "moon.stars.fill")
+}
+
+private struct ArrivalMotion: ViewModifier {
+    let mine: Bool
+    let enabled: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduce
+    @State private var shown = false
+    func body(content: Content) -> some View {
+        let entering = enabled && !shown && !reduce
+        return content
+            .opacity(entering ? 0 : 1)
+            .scaleEffect(entering ? 0.86 : 1, anchor: mine ? .bottomTrailing : .bottomLeading)
+            .offset(x: entering ? (mine ? 20 : -20) : 0, y: entering ? 56 : 0)
+            .onAppear {
+                guard enabled, !reduce else { shown = true; return }
+                DispatchQueue.main.async {
+                    withAnimation(.spring(response: 0.47, dampingFraction: 0.66)) { shown = true }
+                }
+            }
+    }
+}
+
+private struct ReaderButton: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduce
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(.white)
+            .frame(width: 50, height: 50)
+            .background(.regularMaterial, in: Circle())
+            .contentShape(Rectangle())
+            .opacity(configuration.isPressed ? 0.56 : 1)
+            .scaleEffect(configuration.isPressed && !reduce ? 0.9 : 1)
+            .animation(reduce ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
+    }
 }
 
 @main
@@ -123,10 +167,6 @@ private struct Reader: View {
     @State private var readingHistory = false
     private var cursor: Int { scenes.prefix(scene).reduce(line) { $0 + $1.lines.count } }
     private var start: Int { min(max(0, firstSeen), cursor) }
-    private var arrival: AnyTransition {
-        reduceMotion ? .identity : .asymmetric(
-            insertion: .offset(y: 64).combined(with: .scale(scale: 0.94, anchor: .bottom)), removal: .opacity)
-    }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var opaque
     @AppStorage("demo.scene") private var scene = 0
@@ -153,11 +193,8 @@ private struct Reader: View {
 
     var body: some View {
         ZStack(alignment: .leading) {
-            NavigationStack {
-                reader
-                    .toolbar(.hidden, for: .navigationBar)
-            }
-            .simultaneousGesture(pullGesture)
+            reader
+            .allowsHitTesting(!menu)
             .onChange(of: dragging) { active in
                 if !active {
                     DispatchQueue.main.async {
@@ -167,9 +204,9 @@ private struct Reader: View {
             }
             .accessibilityHidden(menu)
             if menu {
-                Color.black.opacity(0.5).ignoresSafeArea().onTapGesture { toggleMenu() }
+                Color.black.opacity(0.5).ignoresSafeArea().onTapGesture { toggleMenu() }.zIndex(2)
                     .accessibilityHidden(true)
-                sidebar.transition(reduceMotion ? .opacity : .move(edge: .leading))
+                sidebar.zIndex(3).transition(reduceMotion ? .opacity : .move(edge: .leading))
             }
         }
         .tint(rose)
@@ -291,7 +328,7 @@ private struct Reader: View {
     private func header(_ proxy: ScrollViewProxy) -> some View {
         HStack(spacing: 0) {
             Button { toggleMenu() } label: {
-                Image(systemName: "line.3.horizontal").frame(width: 46, height: 46).floating()
+                Image(systemName: "line.3.horizontal").font(.title3.bold())
             }.accessibilityLabel("Меню")
             VStack(spacing: 2) {
                 Text("ГЛАВА 0\(scene + 1) / 03").font(.caption2.bold()).tracking(1.3).foregroundStyle(rose)
@@ -299,16 +336,14 @@ private struct Reader: View {
             }.frame(maxWidth: .infinity, minHeight: 50)
              .contentShape(Rectangle()).onTapGesture { surfaceTap(proxy) }
             Button { back() } label: {
-                Image(systemName: "arrow.uturn.backward").frame(width: 46, height: 46).floating()
-            }.disabled(cursor == start).accessibilityLabel("Предыдущая реплика")
-        }.buttonStyle(.plain).padding(.horizontal, 16).padding(.vertical, 4)
-         .background(Color.clear.contentShape(Rectangle()).onTapGesture { surfaceTap(proxy) })
+                Image(systemName: "arrow.uturn.backward").font(.title3.bold())
+            }.opacity(cursor == start ? 0.32 : 1).disabled(cursor == start).accessibilityLabel("Предыдущая реплика")
+        }.buttonStyle(ReaderButton()).padding(.horizontal, 16).padding(.vertical, 4).zIndex(1)
     }
 
     private var reader: some View {
         ScrollViewReader { proxy in
             VStack(spacing: 0) {
-                header(proxy)
                 GeometryReader { bounds in
                     ScrollView {
                         VStack(spacing: 14) {
@@ -322,7 +357,7 @@ private struct Reader: View {
                                     }
                                     card(bubble)
                                 }
-                                .id(bubble.id).transition(arrival)
+                                .id(bubble.id).transition(.identity)
                             }
                         }
                         .padding(.horizontal, 18).padding(.vertical, 12)
@@ -334,7 +369,7 @@ private struct Reader: View {
                         })
                         .contentShape(Rectangle())
                         .onTapGesture { surfaceTap(proxy) }
-                        .animation(swipe ? spring : motion, value: cursor)
+
                     }
                     .overlay(alignment: .bottom) {
                         if !last && pull > 0 && cursor + 1 < transcript.count {
@@ -347,6 +382,7 @@ private struct Reader: View {
                                 .allowsHitTesting(false).accessibilityHidden(true)
                         }
                     }.clipped()
+                    .simultaneousGesture(pullGesture, including: swipe ? .all : .subviews)
                     .coordinateSpace(name: "reader")
                     .onPreferenceChange(BottomEdge.self) { edge in
                         readingHistory = edge > bounds.size.height + 40
@@ -385,6 +421,7 @@ private struct Reader: View {
                     }.frame(maxWidth: .infinity, minHeight: 64)
                     .contentShape(Rectangle()).padding(.bottom, 8)
                     .accessibilityElement(children: .ignore)
+                    .simultaneousGesture(pullGesture)
                     .accessibilityLabel("Следующая реплика")
                     .accessibilityAddTraits(.isButton)
                     .accessibilityAction { if !last { advance() } }
@@ -405,6 +442,7 @@ private struct Reader: View {
                     }.buttonStyle(.plain).padding(.bottom, 10)
                 }
             }
+            .safeAreaInset(edge: .top, spacing: 0) { header(proxy) }
         }
         .background {
             ZStack {
@@ -415,7 +453,7 @@ private struct Reader: View {
                 }
                 LinearGradient(colors: [.black.opacity(0.64), .black.opacity(0.16), .black.opacity(0.62)],
                                startPoint: .top, endPoint: .bottom)
-            }.ignoresSafeArea()
+            }.ignoresSafeArea().allowsHitTesting(false)
         }
     }
 
@@ -464,6 +502,7 @@ private struct Reader: View {
         .padding(mine ? .leading : .trailing, 42)
         .frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
         .accessibilityElement(children: .contain)
+        .modifier(ArrivalMotion(mine: mine, enabled: active && !preview))
     }
 
     private var sidebar: some View {
@@ -476,7 +515,7 @@ private struct Reader: View {
                         Image(systemName: "xmark").frame(width: 44, height: 44)
                     }.accessibilityLabel("Закрыть меню")
                 }
-                Text("ДЕМО").font(.caption.bold()).tracking(2).foregroundStyle(rose)
+                Text("ДЕМО · 0.1.8").font(.caption.bold()).tracking(2).foregroundStyle(rose)
                 Button { toggleMenu() } label: {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Текущая глава").font(.caption).foregroundStyle(.secondary)
@@ -545,6 +584,11 @@ private struct Reader: View {
                 }
                 Toggle("Крупный текст", isOn: $large)
                 Toggle("Аватары", isOn: $portraits)
+                Section("Версия 0.1.8") {
+                    LabeledContent("Фон", value: Artwork.read("Background/background.png") == nil ? "Нет" : "Загружен")
+                    LabeledContent("Портреты", value: String(Set(portraitsByName.values).filter { Artwork.read("Icons/" + $0 + ".png") != nil }.count))
+                    LabeledContent("Вопросы", value: String(BoothQuestion.all.count))
+                }
             }
         }
     }
@@ -556,13 +600,13 @@ private struct Reader: View {
     }
     private func advance() {
         if done { panel = .branches; return }
-        if !last { line += 1 }
+        if !last { withAnimation(spring) { line += 1 } }
         else if answers[scene] < 0 { return }
         else { jump(scene + 1) }
     }
     private func back() {
         guard cursor > start else { return }
-        if line > 0 { line -= 1 }
+        if line > 0 { withAnimation(motion) { line -= 1 } }
         else if scene > 0 {
             scene -= 1
             line = current.lines.count - 1
@@ -580,7 +624,7 @@ private struct BoothQuestion: Decodable, Identifiable {
         return ((try? JSONDecoder().decode([BoothQuestion].self, from: data)) ?? []).filter { $0.en.count == 3 && $0.ru.count == 3 }
     }()
     static func image(_ name: String) -> Image {
-        Image(uiImage: UIImage(contentsOfFile: folder.appendingPathComponent(name + ".webp").path) ?? UIImage())
+        Image(uiImage: Artwork.read("Confession/" + name + ".webp") ?? UIImage())
     }
 }
 
