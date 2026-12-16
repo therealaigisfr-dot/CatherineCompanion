@@ -235,6 +235,7 @@ private struct Reader: View {
     @AppStorage("largeText") private var large = false
     @AppStorage("portraits") private var portraits = true
     @State private var menu = false
+    @State private var cinemaOpen = false
     @State private var boothOpen = false
     @State private var panel: Panel?
     @AppStorage("reader.swipe") private var swipe = false
@@ -272,6 +273,7 @@ private struct Reader: View {
         .id(revision)
         .tint(rose)
         .fullScreenCover(isPresented: $boothOpen) { Confessional(isOpen: $boothOpen) }
+        .fullScreenCover(isPresented: $cinemaOpen) { Cinema(isOpen: $cinemaOpen) }
         .sheet(item: $panel) { item in
             NavigationStack {
                 details(item)
@@ -605,7 +607,7 @@ private struct Reader: View {
                     Text("Ресурсы отсутствуют").font(.headline)
                     AssetImport(revision: $revision)
                 }
-                Text("ДЕМО · 0.1.10").font(.caption.bold()).tracking(2).foregroundStyle(rose)
+                Text("ДЕМО · 0.1.11").font(.caption.bold()).tracking(2).foregroundStyle(rose)
                 Button { toggleMenu() } label: {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Текущая глава").font(.caption).foregroundStyle(.secondary)
@@ -613,6 +615,9 @@ private struct Reader: View {
                         ProgressView(value: Double(line + 1), total: Double(current.lines.count))
                     }.padding(14).background(rose.opacity(0.13), in: RoundedRectangle(cornerRadius: 16))
                 }.padding(.vertical, 14)
+                Button { menu = false; cinemaOpen = true } label: {
+                    Label("Аниме · Автопоказ", systemImage: "film").frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
+                }
                 Button { menu = false; boothOpen = true } label: {
                     Label("Исповедальня", systemImage: "questionmark.circle").frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
                 }
@@ -678,7 +683,7 @@ private struct Reader: View {
                     Toggle("Полные анимации", isOn: $fullMotion)
                     Text(systemReduce && !fullMotion ? "Включено уменьшение движения iOS. Меню и реплики плавно появляются." : "Меню выезжает сбоку, а реплики появляются с отскоком.").font(.footnote)
                 }
-                Section("Версия 0.1.10") {
+                Section("Версия 0.1.11") {
                     AssetImport(revision: $revision)
                     LabeledContent("Фон", value: Artwork.read("Background/background.png") == nil ? "Нет" : "Загружен")
                     LabeledContent("Портреты", value: String(Set(portraitsByName.values).filter { Artwork.read("Icons/" + $0 + ".png") != nil }.count))
@@ -841,5 +846,200 @@ private struct Confessional: View {
         }
         .accessibilityAction(.escape) { isOpen = false }
         .sheet(isPresented: $searching) { picker }
+    }
+}
+
+// Timed subtitles use seconds relative to the first visible cue.
+private struct TimedLine {
+    let start: Double
+    let end: Double
+    let text: String
+    init(_ start: Double, _ end: Double, _ text: String) {
+        self.start = start
+        self.end = end
+        self.text = text
+    }
+    static let demo = [
+        TimedLine(0, 2.8, "Слышишь? Поезд идёт."),
+        TimedLine(3.05, 6.3, "Но здесь уже год никто не ездит."),
+        TimedLine(7.4, 9.8, "Смотри, в окне кто-то есть."),
+        TimedLine(10.0, 11.6, "Где?"),
+        TimedLine(11.8, 14.9, "Во втором вагоне. Видишь?"),
+        TimedLine(15.5, 17.8, "Подожди…"),
+        TimedLine(18.6, 21.1, "Это же мы."),
+        TimedLine(22.4, 26.0, "Тогда кто сейчас стоит на платформе?")
+    ]
+    static func seconds(_ raw: String) -> Double? {
+        let parts = raw.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".").components(separatedBy: ":")
+        guard parts.count == 3, let h = Int(parts[0]), let m = Int(parts[1]), let s = Double(parts[2]),
+              (0...99).contains(h), (0..<60).contains(m), s >= 0, s < 60 else { return nil }
+        return Double(h * 3600 + m * 60) + s
+    }
+    static func parse(_ source: String) throws -> [TimedLine] {
+        var rows: [TimedLine] = []
+        var block: [String] = []
+        let normalized = source.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        for raw in normalized.components(separatedBy: "\n") + [""] {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if !line.isEmpty { block.append(line); continue }
+            guard !block.isEmpty else { continue }
+            defer { block.removeAll() }
+            guard let i = block.firstIndex(where: { $0.contains("-->") }) else { throw CocoaError(.fileReadCorruptFile) }
+            let parts = block[i].components(separatedBy: "-->")
+            guard parts.count == 2, let a = seconds(parts[0]), let b = seconds(parts[1]), b > a,
+                  i + 1 < block.count, rows.count < 5000 else { throw CocoaError(.fileReadCorruptFile) }
+            let text = block.dropFirst(i+1).joined(separator: "\n")
+                .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+            if !text.isEmpty { rows.append(TimedLine(a,b,text)) }
+        }
+        rows.sort { $0.start < $1.start }
+        guard let first = rows.first else { throw CocoaError(.fileReadCorruptFile) }
+        return rows.map { TimedLine($0.start-first.start, $0.end-first.start, $0.text) }
+    }
+}
+
+private struct Cinema: View {
+    @Binding var isOpen: Bool
+    @Environment(\.scenePhase) private var phase
+    @State private var lines = TimedLine.demo
+    @State private var title = "Последний поезд · Демо"
+    @State private var elapsed: Double = 0
+    @State private var anchor: Double?
+    @State private var base: Double = 0
+    @State private var started = false
+    @State private var importing = false
+    @State private var failed = false
+    @State private var wasIdleDisabled = false
+    private var duration: Double { lines.map(\.end).max() ?? 0 }
+    private var playing: Bool { anchor != nil }
+    private var ended: Bool { started && elapsed >= duration }
+    private var now: Double { ProcessInfo.processInfo.systemUptime }
+    private var message: String {
+        if !started { return lines.first?.text ?? "" }
+        if ended { return "Конец сцены" }
+        return lines.filter { $0.start <= elapsed && elapsed < $0.end }.map(\.text).joined(separator: "\n")
+    }
+    private func sync() {
+        guard let anchor else { return }
+        elapsed = min(duration, base + (now - anchor))
+        if elapsed >= duration { self.anchor = nil }
+    }
+    private func toggle() {
+        if playing { sync(); anchor = nil; return }
+        if ended { elapsed = 0 }
+        started = true
+        base = elapsed
+        anchor = now
+    }
+    private func seek(_ position: Double) {
+        elapsed = min(duration, max(0, position))
+        base = elapsed
+        if playing { anchor = ended ? nil : now }
+    }
+    private func reset() {
+        anchor = nil
+        started = false
+        elapsed = 0
+        base = 0
+    }
+    private func stamp(_ value: Double) -> String {
+        String(format: "%02d:%02d", Int(value)/60, Int(value)%60)
+    }
+    private var status: String {
+        if !started { return "Первая реплика" }
+        if ended { return "Сцена завершена" }
+        return playing ? "Автопоказ" : "Пауза"
+    }
+    private func action(_ symbol: String, _ label: String, _ run: @escaping () -> Void) -> some View {
+        Button(action: run) {
+            Image(systemName: symbol).font(.headline).frame(width: 46,height: 46).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityLabel(label)
+    }
+    private var top: some View {
+        HStack {
+            action("chevron.left", "К диалогу") { isOpen = false }
+            Spacer()
+            Label(status, systemImage: playing ? "play.fill" : (ended ? "checkmark" : "film"))
+                .font(.subheadline.weight(.semibold)).foregroundStyle(rose)
+            Spacer()
+            if started {
+                action("arrow.counterclockwise", "К первой реплике") { reset() }
+            } else {
+                action("doc.badge.plus", "Открыть SRT") { importing = true }
+            }
+        }
+    }
+    @ViewBuilder private var bottom: some View {
+        if !started {
+            Text("Когда на экране появится первая реплика, коснитесь экрана телефона.")
+                .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                .frame(maxWidth: 350).padding(.horizontal)
+            Button("Открыть SRT") { importing = true }.frame(minHeight: 44)
+        } else if ended {
+            HStack(spacing: 24) {
+                Button("Ещё раз") { reset() }.buttonStyle(.bordered)
+                Button("К диалогу") { isOpen = false }.buttonStyle(.borderedProminent).tint(rose).foregroundStyle(ink)
+            }.controlSize(.large)
+        } else {
+            if !playing {
+                Slider(value: Binding(get: { elapsed }, set: { seek($0) }), in: 0...duration).tint(rose)
+                    .accessibilityLabel("Позиция в сцене")
+            }
+            HStack(spacing: 22) {
+                Button("−0,5 с") { sync(); seek(elapsed - 0.5) }.frame(minHeight: 46)
+                action(playing ? "pause.fill" : "play.fill", playing ? "Пауза" : "Продолжить", toggle)
+                Button("+0,5 с") { sync(); seek(elapsed + 0.5) }.frame(minHeight: 46)
+            }.font(.subheadline.monospacedDigit()).foregroundStyle(.white.opacity(0.8))
+        }
+        HStack(spacing: 12) {
+            ProgressView(value: elapsed, total: duration).tint(rose)
+            Text(stamp(elapsed) + " / " + stamp(duration)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+        }.padding(.bottom, 8)
+    }
+    var body: some View {
+        VStack(spacing: 6) {
+            top
+            if !started { Text(title).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+            Text(message.isEmpty ? " " : message)
+                .font(.system(size: 34, weight: .semibold, design: .rounded))
+                .lineSpacing(5).multilineTextAlignment(.center).minimumScaleFactor(0.45)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .onTapGesture { if !ended { toggle() } }
+                .accessibilityAddTraits(.isButton)
+                .accessibilityHint(playing ? "Приостановить" : "Начать показ")
+            bottom
+        }
+        .padding(.horizontal, 20).frame(maxWidth: 740)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(LinearGradient(colors: [ink,.black,.black,ink],startPoint: .top,endPoint: .bottom).ignoresSafeArea())
+        .foregroundStyle(.white).tint(rose)
+        .onAppear { wasIdleDisabled = UIApplication.shared.isIdleTimerDisabled }
+        .onDisappear { UIApplication.shared.isIdleTimerDisabled = wasIdleDisabled }
+        .onChange(of: playing) { running in UIApplication.shared.isIdleTimerDisabled = running || wasIdleDisabled }
+        .onChange(of: phase) { value in if value != .active && playing { sync(); anchor = nil } }
+        .task(id: playing) {
+            guard playing else { return }
+            while !Task.isCancelled && playing {
+                sync()
+                do { try await Task.sleep(nanoseconds: 33_000_000) } catch { return }
+            }
+        }
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in
+            guard case .success(let url) = result else { return }
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+                guard size < 2000000 else { throw CocoaError(.fileReadTooLarge) }
+                let source = try String(contentsOf: url, encoding: .utf8)
+                lines = try TimedLine.parse(source)
+                title = url.lastPathComponent
+                reset()
+            } catch { failed = true }
+        }
+        .alert("Не удалось открыть субтитры", isPresented: $failed) {
+            Button("ОК", role: .cancel) {}
+        } message: { Text("Выберите файл SRT в кодировке UTF-8 размером до 2 МБ.") }
     }
 }
