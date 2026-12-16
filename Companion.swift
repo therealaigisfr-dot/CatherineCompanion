@@ -66,7 +66,7 @@ private func story(_ place: Int, _ time: Int) -> [SceneData] {
         ("Рин", "Здесь наши имена. И завтрашняя дата. Нужно решить, когда идти.")]),
     SceneData(name: place == 1 ? "На станции" : "На мосту", lines: [
         ("Рин", time == 1 ? "Уже рассвело. Слышишь? Поезд всё-таки пришёл." : "Мы как раз успели. Слышишь гудок?"),
-        ("Винсент", place == 1 ? "На табло наши имена. А часы так и стоят." : "С моста видно, что в поезде никого нет.")])
+        ("Винсент (кошмар)", place == 1 ? "На табло наши имена. А часы так и стоят." : "С моста видно, что в поезде никого нет.")])
 ]
 }
 
@@ -154,20 +154,7 @@ private struct Reader: View {
         ZStack(alignment: .leading) {
             NavigationStack {
                 reader
-                    .navigationTitle(current.name)
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .navigationBarLeading) {
-                            Button { toggleMenu() } label: {
-                                Image(systemName: "line.3.horizontal").frame(minWidth: 44, minHeight: 44)
-                            }.accessibilityLabel("Меню")
-                        }
-                        ToolbarItem(placement: .navigationBarTrailing) {
-                            Button { back() } label: {
-                                Image(systemName: "arrow.uturn.backward").frame(minWidth: 44, minHeight: 44)
-                            }.disabled(cursor == start).accessibilityLabel("Предыдущая реплика")
-                        }
-                    }
+                    .toolbar(.hidden, for: .navigationBar)
             }
             .simultaneousGesture(pullGesture)
             .onChange(of: dragging) { active in
@@ -293,9 +280,33 @@ private struct Reader: View {
         }
     }
 
+    private func surfaceTap(_ proxy: ScrollViewProxy) {
+        guard !swipe, !menu, panel == nil else { return }
+        if readingHistory { reveal(proxy, animated: true) }
+        else if !last { advance() }
+    }
+
+    private func header(_ proxy: ScrollViewProxy) -> some View {
+        HStack(spacing: 0) {
+            Button { toggleMenu() } label: {
+                Image(systemName: "line.3.horizontal").frame(width: 46, height: 46).floating()
+            }.accessibilityLabel("Меню")
+            VStack(spacing: 2) {
+                Text("ГЛАВА 0\(scene + 1) / 03").font(.caption2.bold()).tracking(1.3).foregroundStyle(rose)
+                Text(current.name).font(.headline).multilineTextAlignment(.center)
+            }.frame(maxWidth: .infinity, minHeight: 50)
+             .contentShape(Rectangle()).onTapGesture { surfaceTap(proxy) }
+            Button { back() } label: {
+                Image(systemName: "arrow.uturn.backward").frame(width: 46, height: 46).floating()
+            }.disabled(cursor == start).accessibilityLabel("Предыдущая реплика")
+        }.buttonStyle(.plain).padding(.horizontal, 16).padding(.vertical, 4)
+         .background(Color.clear.contentShape(Rectangle()).onTapGesture { surfaceTap(proxy) })
+    }
+
     private var reader: some View {
         ScrollViewReader { proxy in
             VStack(spacing: 0) {
+                header(proxy)
                 GeometryReader { bounds in
                     ScrollView {
                         VStack(spacing: 14) {
@@ -320,7 +331,7 @@ private struct Reader: View {
                                 value: box.frame(in: .named("reader")).maxY)
                         })
                         .contentShape(Rectangle())
-                        .onTapGesture { if !swipe && !last { proceed(proxy) } }
+                        .onTapGesture { surfaceTap(proxy) }
                         .animation(swipe ? spring : motion, value: cursor)
                     }
                     .overlay(alignment: .bottom) {
@@ -375,6 +386,14 @@ private struct Reader: View {
                     .accessibilityLabel("Следующая реплика")
                     .accessibilityAddTraits(.isButton)
                     .accessibilityAction { if !last { advance() } }
+                } else if !readingHistory && !last {
+                    Text("Коснитесь экрана, чтобы продолжить")
+                        .font(.subheadline.weight(.medium)).shadow(radius: 4)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity, minHeight: 58)
+                        .contentShape(Rectangle())
+                        .onTapGesture { surfaceTap(proxy) }
+                        .accessibilityAction { surfaceTap(proxy) }
                 } else {
                     Button { proceed(proxy) } label: {
                         Label(readingHistory ? "К последней реплике" : hint,
@@ -410,20 +429,26 @@ private struct Reader: View {
         else { advance() }
     }
 
+    private func portrait(_ id: String) -> some View {
+        art("Icons/" + id).resizable().scaledToFill()
+            .frame(width: 40, height: 40).clipShape(Circle())
+            .background(rose.opacity(0.17), in: Circle()).accessibilityHidden(true)
+    }
+
     private func card(_ bubble: Bubble, preview: Bool = false) -> some View {
         let entry = scenes[bubble.scene].lines[bubble.line]
         let active = preview || (bubble.scene == scene && bubble.line == line)
-        let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
-        return VStack(alignment: .leading, spacing: 12) {
+        let id = portraitsByName[entry.0] ?? "generic"
+        let mine = id == "vincent" || id == "vincent_nightmare"
+        let fill = mine ? Color(red: 0.33, green: 0.12, blue: 0.22) : ink
+        let shape = RoundedRectangle(cornerRadius: 23, style: .continuous)
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                if portraits {
-                    art("Icons/" + (portraitsByName[entry.0] ?? "generic"))
-                        .resizable().scaledToFill()
-                        .frame(width: 48, height: 48).clipShape(Circle())
-                        .background(rose.opacity(0.17), in: Circle()).accessibilityHidden(true)
-                }
+                if portraits && !mine { portrait(id) }
                 Text(entry.0).font(.headline)
+                if portraits && mine { portrait(id) }
             }.foregroundStyle(active ? rose : Color.white.opacity(0.78))
+             .frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
             Text(entry.1).font(large ? .title2 : .body).lineSpacing(4)
                 .foregroundStyle(Color.white.opacity(active ? 1 : 0.78))
                 .fixedSize(horizontal: false, vertical: true)
@@ -431,9 +456,11 @@ private struct Reader: View {
                 decision(bubble.scene)
             }
         }
-        .padding(20).frame(maxWidth: .infinity, alignment: .leading)
-        .background(ink.opacity(opaque ? 1 : (active ? 0.92 : 0.78)), in: shape)
+        .padding(.horizontal, 17).padding(.vertical, 14)
+        .background(fill.opacity(opaque ? 1 : (active ? 0.92 : 0.78)), in: shape)
         .overlay(shape.strokeBorder(active ? rose.opacity(0.42) : .white.opacity(0.12)))
+        .padding(mine ? .leading : .trailing, 42)
+        .frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
         .accessibilityElement(children: .contain)
     }
 
