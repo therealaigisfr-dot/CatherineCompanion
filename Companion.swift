@@ -966,7 +966,7 @@ private struct FilmPicker: View {
     }
 }
 private struct Cinema: View {
-    var initialFilm: String = "001"
+    var initialFilm: String? = nil
     var completedFilm: ((String) -> Void)? = nil
     @State private var tracks: FilmTracks = [:]
     @State private var picking = false
@@ -977,10 +977,10 @@ private struct Cinema: View {
         guard let data = Artwork.bytes("Story/films.json"),
               let films = try? JSONDecoder().decode(FilmTracks.self, from: data) else { return }
         tracks = films
-        if let first = films["ru"]?[initialFilm], !first.isEmpty {
+        if let initialFilm, let first = films["ru"]?[initialFilm], !first.isEmpty {
             lines = first
             title = "MOV " + initialFilm
-        }
+        } else if initialFilm == nil { picking = true }
     }
     private var filmSheet: some View {
         FilmPicker(tracks: tracks) { name, track in
@@ -992,8 +992,8 @@ private struct Cinema: View {
 
     @Binding var isOpen: Bool
     @Environment(\.scenePhase) private var phase
-    @State private var lines = TimedLine.demo
-    @State private var title = "Последний поезд · Демо"
+    @State private var lines: [TimedLine] = []
+    @State private var title = ""
     @State private var elapsed: Double = 0
     @State private var anchor: Double?
     @State private var base: Double = 0
@@ -1036,6 +1036,7 @@ private struct Cinema: View {
         String(format: "%02d:%02d", Int(value)/60, Int(value)%60)
     }
     private var status: String {
+        if lines.isEmpty { return "Аниме" }
         if !started { return "Первая реплика" }
         if ended { return "Сцена завершена" }
         return playing ? "Автопоказ" : "Пауза"
@@ -1061,7 +1062,7 @@ private struct Cinema: View {
     }
     @ViewBuilder private var bottom: some View {
         if !started {
-            Text("Когда на экране появится первая реплика, коснитесь экрана телефона.")
+            Text(lines.isEmpty ? "Золотой театр — игровая сцена. Откройте её в разделе «Сюжет»." : "Когда на экране появится первая реплика, коснитесь экрана телефона.")
                 .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 .frame(maxWidth: 350).padding(.horizontal)
             HStack(spacing: 20) {
@@ -1085,7 +1086,7 @@ private struct Cinema: View {
             }.font(.subheadline.monospacedDigit()).foregroundStyle(.white.opacity(0.8))
         }
         HStack(spacing: 12) {
-            ProgressView(value: elapsed, total: duration).tint(rose)
+            ProgressView(value: elapsed, total: max(duration,0.001)).tint(rose)
             Text(stamp(elapsed) + " / " + stamp(duration)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
         }.padding(.bottom, 8)
     }
@@ -1094,6 +1095,9 @@ private struct Cinema: View {
             top
             if !started { Text(title).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
             VStack(spacing: 10) {
+                if lines.isEmpty {
+                    Text(initialFilm == nil ? "Выберите ролик" : "Субтитры к ролику недоступны")
+                }
                 if ended { Text("Конец сцены") }
                 if playing && visible.isEmpty, let next = lines.first(where: { $0.start > elapsed }) {
                     Text("До реплики · " + String(Int(ceil(next.start - elapsed))) + " с").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
@@ -1109,7 +1113,7 @@ private struct Cinema: View {
                 .lineSpacing(5).multilineTextAlignment(.center).minimumScaleFactor(0.45)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle())
-                .onTapGesture { if !ended { toggle() } }
+                .onTapGesture { if lines.isEmpty { picking = true } else if !ended { toggle() } }
                 .accessibilityAddTraits(.isButton)
                 .accessibilityHint(playing ? "Приостановить" : "Начать показ")
             bottom
@@ -1348,7 +1352,9 @@ private struct EventReader: View {
                 Text(page.title.isEmpty ? page.id : page.title).font(.headline).lineLimit(2).minimumScaleFactor(0.7)
                 Text("\(cursor + 1) / \(lines.count)").font(.caption.monospacedDigit())
             }.frame(maxWidth: .infinity).shadow(radius: 3)
-            Button { movie = true } label: { Image(systemName: "film") }.accessibilityLabel("Аниме")
+            if page.film != nil {
+                Button { filmFinished = false; movie = true } label: { Image(systemName: "film") }.accessibilityLabel("Повторить ролик")
+            }
             if !archive && page.film == nil { Button(original ? "RU" : "EN") { original.toggle() } }
             Button { move(-1) } label: { Image(systemName: "arrow.uturn.backward") }.disabled(cursor == 0).accessibilityLabel("Назад")
         }.readerControls().padding(.horizontal,12).padding(.vertical,4)
@@ -1419,7 +1425,7 @@ private struct EventReader: View {
             header.background(GeometryReader { g in
                 Color.clear.preference(key: FooterHeight.self,value: g.size.height)
             }).onPreferenceChange(FooterHeight.self) { if $0 > 0 && abs(topHeight-$0) > 0.5 { topHeight = $0 } }
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 28)).padding(.horizontal,6)
+            .padding(.horizontal,6)
         }.foregroundStyle(.white).background {
             GeometryReader { box in
                 art("Background/background").resizable().scaledToFill().frame(width: box.size.width,height: box.size.height).clipped()
@@ -1435,7 +1441,7 @@ private struct EventReader: View {
         }
         .fullScreenCover(isPresented: $movie, onDismiss: {
             if page.film != nil && filmFinished { move(lines.count - 1 - cursor) }
-        }) { Cinema(initialFilm: page.film ?? "001", completedFilm: { name in filmFinished = name == "MOV " + (page.film ?? "") }, isOpen: $movie) }
+        }) { Cinema(initialFilm: page.film, completedFilm: { name in filmFinished = name == "MOV " + (page.film ?? "") }, isOpen: $movie) }
         .fullScreenCover(isPresented: $ropes,onDismiss: {
             if let target = destination { jump(target) }
         }) { Confessional(picked: select, isOpen: $ropes) }
