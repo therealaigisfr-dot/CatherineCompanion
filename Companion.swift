@@ -2,6 +2,43 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+private let releaseName = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "—"
+private let buildNumber = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "—"
+
+private struct StoryData {
+    let route: [EventPage]
+    let archive: [EventPage]
+    let films: FilmTracks
+    let source: String
+    init?(_ files: [String:Data], _ source: String) {
+        let decoder = JSONDecoder()
+        guard let a = files["Story/route.json"], let b = files["Story/films.json"],
+              let c = files["Story/events.json"],
+              let route = try? decoder.decode([EventPage].self, from: a),
+              let films = try? decoder.decode(FilmTracks.self, from: b),
+              let pages = try? decoder.decode([EventPage].self, from: c),
+              !route.isEmpty, !pages.isEmpty, let ru = films["ru"], !ru.isEmpty else { return nil }
+        let ids = Set(route.map(\.id))
+        guard ids.count == route.count, route.contains(where: { $0.start == true }) else { return nil }
+        for p in route {
+            if !p.lines.contains(where: { !$0.ru.isEmpty }) { return nil }
+            if let film = p.film, ru[film]?.isEmpty != false { return nil }
+            if (p.left == nil) != (p.right == nil) { return nil }
+            for link in [p.next,p.left,p.right].compactMap({ $0 }) {
+                if !ids.contains(link) { return nil }
+            }
+        }
+        var ordered: [EventPage] = []
+        if let file = files["Story/timeline.json"] {
+            ordered = (try? decoder.decode([EventPage].self, from: file)) ?? []
+        }
+        self.archive = (ordered + pages).filter { !$0.lines.isEmpty }
+        self.route = route
+        self.films = films
+        self.source = source
+    }
+}
+
 private let portraitsByName = [
     "Винсент": "vincent", "Винсент (кошмар)": "vincent_nightmare",
     "Кэтрин": "catherine", "Кэтрин Макбрайд": "katherine",
@@ -15,6 +52,19 @@ private enum Artwork {
         if let data = try? Data(contentsOf: imported), let decoded = try? decode(data) { return decoded }
         return [:]
     }()
+    static var story: StoryData? = resolve()
+    static func resolve() -> StoryData? {
+        let root = Bundle.main.bundleURL
+        if let data = try? Data(contentsOf: root.appendingPathComponent("Story.plist")),
+           let files = try? PropertyListDecoder().decode([String:Data].self, from: data),
+           let current = StoryData(files,"Встроенный") { return current }
+        var files: [String:Data] = [:]
+        for key in ["route","films","events","timeline"] {
+            let path = "Story/" + key + ".json"
+            files[path] = try? Data(contentsOf: root.appendingPathComponent("Assets/" + path))
+        }
+        return StoryData(files,"Встроенный") ?? StoryData(pack,"Из файла")
+    }
     static func decode(_ data: Data) throws -> [String: Data] {
         let dict = try PropertyListDecoder().decode([String: Data].self, from: data)
         guard let raw = dict["Confession/questions.json"],
@@ -33,17 +83,15 @@ private enum Artwork {
         guard (try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) < 25000000 else { throw CocoaError(.fileReadTooLarge) }
         let data = try Data(contentsOf: url)
         let decoded = try decode(data)
+        guard StoryData(decoded,"Из файла") != nil else { throw CocoaError(.fileReadCorruptFile) }
         try FileManager.default.createDirectory(at: imported.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: imported, options: .atomic)
         pack = decoded
+        story = resolve()
         images.removeAllObjects()
         BoothQuestion.all = BoothQuestion.load()
     }
     static func bytes(_ name: String) -> Data? {
-        if name == "Story/events.json", pack["Story/route.json"] == nil,
-           let bundled = try? Data(contentsOf: Bundle.main.bundleURL.appendingPathComponent("Assets/" + name)) {
-            return bundled
-        }
         if let data = pack[name] { return data }
         return try? Data(contentsOf: Bundle.main.bundleURL.appendingPathComponent("Assets/" + name))
     }
@@ -61,6 +109,18 @@ private func art(_ path: String) -> Image {
     return path.hasPrefix("Icons/") ? Image(systemName: "person.circle.fill") : Image(uiImage: UIImage())
 }
 
+private struct StoryStatus: View {
+    var body: some View {
+        if let story = Artwork.story {
+            LabeledContent("Сюжет", value: story.source)
+            LabeledContent("Сцены и развилки", value: String(story.route.count))
+            LabeledContent("Аниме · RU", value: String(story.films["ru"]?.count ?? 0))
+        } else {
+            Text("Сюжет не загружен. Выберите полный пакет ресурсов.").foregroundStyle(.orange)
+        }
+    }
+}
+
 private struct AssetImport: View {
     @State private var choosing = false
     @State private var error = false
@@ -75,7 +135,7 @@ private struct AssetImport: View {
             }
             .alert("Не удалось загрузить ресурсы", isPresented: $error) {
                 Button("ОК", role: .cancel) {}
-            } message: { Text("Выберите файл CatherineAssets.plist.") }
+            } message: { Text("Нужен полный пакет .plist со сценами, переходами и роликами. Старые ресурсы не изменены.") }
     }
 }
 
@@ -609,14 +669,14 @@ private struct Reader: View {
                         Image(systemName: "xmark").frame(width: 44, height: 44)
                     }.accessibilityLabel("Закрыть меню")
                 }
-                if Artwork.read("Logo/logo.png") == nil {
-                    Text("Ресурсы отсутствуют").font(.headline)
+                if Artwork.story == nil {
+                    Text("Нет полного пакета сюжета").font(.headline)
                     AssetImport(revision: $revision)
                 }
                 Button { menu = false; archiveOpen = true } label: {
                     Label("Сюжет · Перевод", systemImage: "text.book.closed").frame(maxWidth: .infinity, minHeight: 52, alignment: .leading).foregroundStyle(rose)
                 }
-                Text("ДЕМО · 0.2.1").font(.caption.bold()).tracking(2).foregroundStyle(rose)
+                Text("ДЕМО · " + releaseName).font(.caption.bold()).tracking(2).foregroundStyle(rose)
                 Button { toggleMenu() } label: {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Текущая глава").font(.caption).foregroundStyle(.secondary)
@@ -692,7 +752,8 @@ private struct Reader: View {
                     Toggle("Полные анимации", isOn: $fullMotion)
                     Text(systemReduce && !fullMotion ? "Включено уменьшение движения iOS. Меню и реплики плавно появляются." : "Меню выезжает сбоку, а реплики появляются с отскоком.").font(.footnote)
                 }
-                Section("Версия 0.2.1") {
+                Section("Версия " + releaseName + " (" + buildNumber + ")") {
+                    StoryStatus()
                     AssetImport(revision: $revision)
                     LabeledContent("Фон", value: Artwork.read("Background/background.png") == nil ? "Нет" : "Загружен")
                     LabeledContent("Портреты", value: String(Set(portraitsByName.values).filter { Artwork.read("Icons/" + $0 + ".png") != nil }.count))
@@ -946,7 +1007,7 @@ private struct FilmPicker: View {
                     Text("Русский").tag("ru")
                     Text("日本語").tag("ja")
                 }.pickerStyle(.segmented)
-                Text(tracks.isEmpty ? "Импортируйте пакет 0.2.1 в настройках." : "Таймкоды японской дорожки. Имена указаны по контексту.").font(.footnote).foregroundStyle(.secondary)
+                Text(tracks.isEmpty ? "Нужен полный пакет ресурсов. Откройте настройки." : "Таймкоды японской дорожки. Имена указаны по контексту.").font(.footnote).foregroundStyle(.secondary)
                 ForEach(keys, id: \.self) { key in
                     if let lines = tracks[language]?[key], let first = lines.first {
                         Button {
@@ -974,8 +1035,7 @@ private struct Cinema: View {
     private func loadFilms() {
         guard !loaded else { return }
         loaded = true
-        guard let data = Artwork.bytes("Story/films.json"),
-              let films = try? JSONDecoder().decode(FilmTracks.self, from: data) else { return }
+        guard let films = Artwork.story?.films else { return }
         tracks = films
         if let initialFilm, let first = films["ru"]?[initialFilm], !first.isEmpty {
             lines = first
@@ -1161,6 +1221,9 @@ private struct EventPage: Decodable, Identifiable {
     let id, title: String
     let lines: [EventLine]
     var choices: [String]? = nil
+    var day: Int? = nil
+    var start: Bool? = nil
+    var gap: Bool? = nil
     var film: String? = nil
     var next: String? = nil
     var left: String? = nil
@@ -1191,18 +1254,34 @@ private struct EventSummary: View {
 
 private struct EventLibrary: View {
     @Binding var open: Bool
-    @State private var pages: [EventPage] = []
-    @State private var route: [EventPage] = []
+    @State private var importRevision = 0
+    private var pages: [EventPage] { Artwork.story?.archive ?? [] }
+    private var route: [EventPage] { Artwork.story?.route ?? [] }
     @AppStorage("story.resume") private var resume = ""
     @State private var query = ""
     @State private var index = false
     @State private var selected: EventPage?
     private var results: [EventPage] {
-        (index || route.isEmpty ? pages : route).filter { page in
-            (index || (!page.title.isEmpty && !page.id.hasPrefix("decision/"))) && (query.isEmpty || page.id.contains(query) ||
-                page.title.localizedCaseInsensitiveContains(query) || page.lines.contains {
-                    $0.source.localizedCaseInsensitiveContains(query) || $0.ru.localizedCaseInsensitiveContains(query)
-                })
+        let list = index ? pages : route
+        return list.filter(matches)
+    }
+    private func matches(_ page: EventPage) -> Bool {
+        if !index && (page.title.isEmpty || page.id.hasPrefix("decision/")) { return false }
+        if query.isEmpty || page.id.contains(query) { return true }
+        if let n = page.day, ("День " + String(n)).localizedCaseInsensitiveContains(query) { return true }
+        if page.title.localizedCaseInsensitiveContains(query) { return true }
+        return page.lines.contains { $0.source.localizedCaseInsensitiveContains(query) || $0.ru.localizedCaseInsensitiveContains(query) }
+    }
+    private var dayStarts: [EventPage] {
+        route.filter { $0.start == true }.sorted { ($0.day ?? 0) < ($1.day ?? 0) }
+    }
+    private var dayList: some View {
+        Section("По дням · доступные фрагменты") {
+            ForEach(dayStarts) { start in
+                Button { selected = start } label: {
+                    Text("День \(start.day ?? 0) · \(start.title)")
+                }
+            }
         }
     }
     var body: some View {
@@ -1212,11 +1291,13 @@ private struct EventLibrary: View {
                     Text("Перевод").tag(false)
                     Text("Архив EN").tag(true)
                 }.pickerStyle(.segmented)
+                if !index && query.isEmpty && !dayStarts.isEmpty { dayList }
                 if !index, query.isEmpty, let last = route.first(where: { $0.id == resume }) {
                     Button("Продолжить · " + last.title) { selected = last }
                 }
                 if pages.isEmpty {
-                    Text("Загрузите пакет ресурсов с диалогами в настройках.")
+                    StoryStatus()
+                    AssetImport(revision: $importRevision)
                 } else {
                     Text(index ? "Спойлеры. EVT — порядок вызовов внутри сцены, включая разные ветки. Ниже — исходные файлы." : "Черновик. Имена и переходы между сценами предварительные. Сверяйтесь с экраном. Варианты ответов зависят от выбранной верёвки.")
                         .font(.footnote).foregroundStyle(.secondary)
@@ -1230,20 +1311,7 @@ private struct EventLibrary: View {
             .navigationTitle("Сюжет").searchable(text: $query, prompt: "Сцена или реплика")
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("К диалогу") { open = false } } }
         }.tint(rose)
-        .onAppear {
-            if let data = Artwork.bytes("Story/route.json"),
-               let rows = try? JSONDecoder().decode([EventPage].self, from: data) {
-                route = rows.filter { !$0.lines.isEmpty }
-            }
-            if let data = Artwork.bytes("Story/events.json"),
-               let rows = try? JSONDecoder().decode([EventPage].self, from: data) {
-                pages = rows.filter { !$0.lines.isEmpty }
-                if let file = Artwork.bytes("Story/timeline.json"),
-                   let events = try? JSONDecoder().decode([EventPage].self, from: file) {
-                    pages.insert(contentsOf: events.filter { !$0.lines.isEmpty }, at: 0)
-                }
-            }
-        }
+        .id(importRevision)
         .fullScreenCover(item: $selected) { page in
             StorySession(current: page, archive: index, route: route) { selected = nil }
         }
@@ -1274,7 +1342,7 @@ private struct EventReader: View {
     @Environment(\.accessibilityReduceTransparency) private var opaque
     @AppStorage("story.resume") private var resume = ""
     private var following: EventPage? { route.first { $0.id == page.next } }
-    private var isQuestion: Bool { page.left != nil && page.right != nil }
+    private var isQuestion: Bool { page.left != nil && page.right != nil && page.choices == nil }
     private var routeKey: String { "story.choice." + page.id }
     private var nextLabel: String { following?.title ?? "К списку сцен" }
     private func select(_ number: Int, _ side: Int) {
@@ -1302,6 +1370,11 @@ private struct EventReader: View {
     private var key: String { "story." + page.id + (archive ? ".en" : ".ru") }
     private var lines: [EventLine] { archive ? page.lines : page.lines.filter { !$0.ru.isEmpty } }
     private func move(_ delta: Int) {
+        if delta == 1 && !archive && isQuestion && cursor == lines.count-1 {
+            destination = nil
+            ropes = true
+            return
+        }
         let target = cursor + delta
         guard lines.indices.contains(target) else { return }
         cursor = target
@@ -1364,12 +1437,12 @@ private struct EventReader: View {
             Color.clear.frame(height: 8).allowsHitTesting(false)
         } else if cursor + 1 >= lines.count {
             Button {
-                if !archive && isQuestion { ropes = true }
+                if !archive && isQuestion { destination = nil; ropes = true }
                 else if !archive, let next = following { jump(next) }
                 else { close() }
             } label: {
                 VStack(spacing: 3) {
-                    if !archive && following != nil { Text("Следующая сцена").font(.caption.bold()) }
+                    if !archive && following != nil { Text(page.gap == true ? "Далее с пропуском" : "Следующая сцена").font(.caption.bold()) }
                     Text(isQuestion && !archive ? "Выбрать вопрос" : nextLabel).font(.headline)
                 }.padding(6)
             }.buttonStyle(.borderedProminent).tint(rose).foregroundStyle(ink).padding(6)
@@ -1415,8 +1488,8 @@ private struct EventReader: View {
                     GeometryReader { box in transcript(proxy,box) }
                     footer.background(GeometryReader { g in Color.clear.preference(key: FooterHeight.self,value: g.size.height) })
                         .onPreferenceChange(FooterHeight.self) { if $0 > 0 && abs(footerHeight-$0) > 0.5 { footerHeight = $0 } }
-                        .opacity(bottom ? 1 : 0).allowsHitTesting(bottom && cursor+1 >= lines.count).accessibilityHidden(!bottom)
-                    if !bottom {
+                        .opacity(bottom || cursor+1 >= lines.count ? 1 : 0).allowsHitTesting(cursor+1 >= lines.count).accessibilityHidden(!bottom && cursor+1 < lines.count)
+                    if !bottom && cursor+1 < lines.count {
                         Button { showEnd(proxy) } label: { Image(systemName:"arrow.down").padding(12).background(.regularMaterial,in: Circle()) }
                         .accessibilityLabel("К последней реплике").padding(6)
                     }
