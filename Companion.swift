@@ -966,6 +966,8 @@ private struct FilmPicker: View {
     }
 }
 private struct Cinema: View {
+    var initialFilm: String = "001"
+    var completedFilm: ((String) -> Void)? = nil
     @State private var tracks: FilmTracks = [:]
     @State private var picking = false
     @State private var loaded = false
@@ -975,9 +977,9 @@ private struct Cinema: View {
         guard let data = Artwork.bytes("Story/films.json"),
               let films = try? JSONDecoder().decode(FilmTracks.self, from: data) else { return }
         tracks = films
-        if let first = films["ru"]?["001"], !first.isEmpty {
+        if let first = films["ru"]?[initialFilm], !first.isEmpty {
             lines = first
-            title = "MOV 001"
+            title = "MOV " + initialFilm
         }
     }
     private var filmSheet: some View {
@@ -1117,6 +1119,7 @@ private struct Cinema: View {
         .background(LinearGradient(colors: [ink,.black,.black,ink],startPoint: .top,endPoint: .bottom).ignoresSafeArea())
         .foregroundStyle(.white).tint(rose)
         .sheet(isPresented: $picking) { filmSheet }
+        .onChange(of: ended) { if $0 { completedFilm?(title) } }
         .onAppear { wasIdleDisabled = UIApplication.shared.isIdleTimerDisabled; loadFilms() }
         .onDisappear { UIApplication.shared.isIdleTimerDisabled = wasIdleDisabled }
         .onChange(of: playing) { running in UIApplication.shared.isIdleTimerDisabled = running || wasIdleDisabled }
@@ -1153,6 +1156,7 @@ private struct EventLine: Decodable {
 private struct EventPage: Decodable, Identifiable {
     let id, title: String
     let lines: [EventLine]
+    var film: String? = nil
     var next: String? = nil
     var left: String? = nil
     var right: String? = nil
@@ -1251,6 +1255,9 @@ private struct EventReader: View {
     let route: [EventPage]
     let jump: (EventPage) -> Void
     let close: () -> Void
+    @State private var filmFinished = false
+    @State private var openedFilm = false
+    @State private var topHeight: CGFloat = 54
     @State private var ropes = false
     @State private var movie = false
     @State private var destination: EventPage?
@@ -1321,7 +1328,7 @@ private struct EventReader: View {
                 Text("\(cursor + 1) / \(lines.count)").font(.caption.monospacedDigit())
             }.frame(maxWidth: .infinity).shadow(radius: 3)
             Button { movie = true } label: { Image(systemName: "film") }.accessibilityLabel("Аниме")
-            if !archive { Button(original ? "RU" : "EN") { original.toggle() } }
+            if !archive && page.film == nil { Button(original ? "RU" : "EN") { original.toggle() } }
             Button { move(-1) } label: { Image(systemName: "arrow.uturn.backward") }.disabled(cursor == 0).accessibilityLabel("Назад")
         }.readerControls().padding(.horizontal,12).padding(.vertical,4)
     }
@@ -1346,10 +1353,11 @@ private struct EventReader: View {
         let items = lines
         return ScrollView {
             VStack(spacing: 0) {
+                Color.clear.frame(height: topHeight + box.safeAreaInsets.top)
                 VStack(spacing: 14) {
                     ForEach(0..<min(cursor+1,items.count),id: \.self) { i in row(items[i],i == cursor) }
                 }.padding(.horizontal,12).padding(.vertical,12)
-                 .frame(maxWidth: .infinity,minHeight: max(0,box.size.height-footerHeight),alignment: .top)
+                 .frame(maxWidth: .infinity,minHeight: max(0,box.size.height-footerHeight-topHeight),alignment: .top)
                 Color.clear.frame(height: footerHeight + box.safeAreaInsets.bottom).id("end")
             }
             .background(GeometryReader { g in Color.clear.preference(key: BottomEdge.self,value: g.frame(in: .named("story")).maxY) })
@@ -1357,7 +1365,7 @@ private struct EventReader: View {
                 if !bottom { showEnd(proxy) } else if !swipe { move(1) }
             }
         }.coordinateSpace(name: "story")
-        .onPreferenceChange(BottomEdge.self) { bottom = $0 <= box.size.height + box.safeAreaInsets.bottom + 34 }
+        .onPreferenceChange(BottomEdge.self) { bottom = $0 <= box.size.height + box.safeAreaInsets.bottom + box.safeAreaInsets.top + 34 }
         .simultaneousGesture(DragGesture(minimumDistance: 8).onChanged { _ in
             if canPull == nil { canPull = bottom }
         }.onEnded { drag in
@@ -1369,11 +1377,10 @@ private struct EventReader: View {
         .onChange(of: footerHeight) { _ in showEnd(proxy) }
         .onChange(of: original) { _ in if bottom { showEnd(proxy) } }
         .onChange(of: box.size) { _ in if bottom { showEnd(proxy) } }
-        .ignoresSafeArea(.container, edges: .bottom)
+        .ignoresSafeArea(.container, edges: .vertical)
     }
     var body: some View {
-        VStack(spacing: 0) {
-            header
+        ZStack(alignment: .top) {
             ScrollViewReader { proxy in
                 ZStack(alignment: .bottom) {
                     GeometryReader { box in transcript(proxy,box) }
@@ -1386,6 +1393,10 @@ private struct EventReader: View {
                     }
                 }
             }
+            header.background(GeometryReader { g in
+                Color.clear.preference(key: FooterHeight.self,value: g.size.height)
+            }).onPreferenceChange(FooterHeight.self) { if $0 > 0 && abs(topHeight-$0) > 0.5 { topHeight = $0 } }
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 28)).padding(.horizontal,6)
         }.foregroundStyle(.white).background {
             GeometryReader { box in
                 art("Background/background").resizable().scaledToFill().frame(width: box.size.width,height: box.size.height).clipped()
@@ -1394,8 +1405,14 @@ private struct EventReader: View {
         }.onAppear {
             cursor = min(max(0,UserDefaults.standard.integer(forKey:key)),max(0,lines.count-1))
             if !archive { resume = page.id }
+            if page.film != nil && !openedFilm {
+                openedFilm = true
+                movie = true
+            }
         }
-        .fullScreenCover(isPresented: $movie) { Cinema(isOpen: $movie) }
+        .fullScreenCover(isPresented: $movie, onDismiss: {
+            if page.film != nil && filmFinished { move(lines.count - 1 - cursor) }
+        }) { Cinema(initialFilm: page.film ?? "001", completedFilm: { name in filmFinished = name == "MOV " + (page.film ?? "") }, isOpen: $movie) }
         .fullScreenCover(isPresented: $ropes,onDismiss: {
             if let target = destination { jump(target) }
         }) { Confessional(picked: select, isOpen: $ropes) }
