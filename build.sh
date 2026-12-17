@@ -5,7 +5,7 @@ check=$(mktemp -d)
 trap 'rm -rf "$check"' EXIT
 echo 'import Foundation' > "$check/test.swift"
 sed -n '/^private struct TimedLine: Decodable {/,/^}/p' Companion.swift >> "$check/test.swift"
-sed -n '/^private typealias FilmTracks/p; /^private struct EventLine:/,/^}/p; /^private struct EventPage:/,/^}/p; /^private struct StoryData {/,/^}/p' Companion.swift >> "$check/test.swift"
+sed -n '/^private typealias FilmTracks/p; /^private struct FilmOption:/,/^}/p; /^private struct EventLine:/,/^}/p; /^private struct EventPage:/,/^}/p; /^private struct StoryData {/,/^}/p' Companion.swift >> "$check/test.swift"
 cat >> "$check/test.swift" <<'TEST'
 private let cues = try TimedLine.parse("1\r\n00:00:08,100 --> 00:00:10,500\r\nТест\r\nдва\r\n\r\n2\r\n00:00:11,100 --> 00:00:12,100\r\nСледующая")
 precondition(cues.count == 2 && cues[0].start == 0 && cues[0].text == "Тест\nдва")
@@ -26,6 +26,13 @@ precondition(library?.route.first?.day == 6 && library?.route.first?.next == "b"
 precondition(library?.route.last?.left == "a" && library?.films["ru"]?["01"]?.count == 1)
 files["Story/films.json"] = Data()
 precondition(StoryData(files,"broken") == nil)
+private let fixture: FilmTracks = ["ru": Dictionary(uniqueKeysWithValues: (1...18).map { (String(format:"%03d",$0),cues) }),"ja":["400":named]]
+precondition(FilmOption.list(fixture,"ru","").count == 18)
+precondition(FilmOption.list(fixture,"ru","MOV 002").first?.lines.count == 2)
+precondition(FilmOption.list(fixture,"ru","тест").count == 18)
+precondition(FilmOption.list(fixture,"ja","").count == 1)
+precondition(FilmOption.list(fixture,"ru","no match").isEmpty)
+print("Film list checks passed")
 print("Story import and branch checks passed")
 print("Cue timing and speaker checks passed")
 TEST
@@ -43,7 +50,7 @@ xcrun --sdk iphoneos swiftc -parse-as-library -target arm64-apple-ios16.0 -sdk "
 python3 - <<'PY'
 import plistlib
 with open('Payload/Companion.app/Info.plist','wb') as f:
-    plistlib.dump(dict(CFBundleIdentifier='app.catherinecompanion.reader',CFBundleName='Companion',CFBundleExecutable='Companion',CFBundlePackageType='APPL',CFBundleIcons={'CFBundlePrimaryIcon':{'CFBundleIconFiles':['Icon120','Icon180']}}, **{'CFBundleIcons~ipad':{'CFBundlePrimaryIcon':{'CFBundleIconFiles':['Icon152','Icon167']}}},CFBundleVersion='18',CFBundleShortVersionString='0.2.4',CFBundleInfoDictionaryVersion='6.0',CFBundleSupportedPlatforms=['iPhoneOS'],UIDeviceFamily=[1,2],MinimumOSVersion='16.0',LSRequiresIPhoneOS=True,UILaunchScreen={},UISupportedInterfaceOrientations=['UIInterfaceOrientation'+x for x in ('Portrait','LandscapeLeft','LandscapeRight','PortraitUpsideDown')]), f)
+    plistlib.dump(dict(CFBundleIdentifier='app.catherinecompanion.reader',CFBundleName='Companion',CFBundleExecutable='Companion',CFBundlePackageType='APPL',CFBundleIcons={'CFBundlePrimaryIcon':{'CFBundleIconFiles':['Icon120','Icon180']}}, **{'CFBundleIcons~ipad':{'CFBundlePrimaryIcon':{'CFBundleIconFiles':['Icon152','Icon167']}}},CFBundleVersion='19',CFBundleShortVersionString='0.2.5',CFBundleInfoDictionaryVersion='6.0',CFBundleSupportedPlatforms=['iPhoneOS'],UIDeviceFamily=[1,2],MinimumOSVersion='16.0',LSRequiresIPhoneOS=True,UILaunchScreen={},UISupportedInterfaceOrientations=['UIInterfaceOrientation'+x for x in ('Portrait','LandscapeLeft','LandscapeRight','PortraitUpsideDown')]), f)
 PY
 plutil -lint "$app/Info.plist"
 lipo "$app/Companion" -verify_arch arm64

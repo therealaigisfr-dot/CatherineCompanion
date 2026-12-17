@@ -987,66 +987,83 @@ private struct TimedLine: Decodable {
 }
 
 private typealias FilmTracks = [String: [String: [TimedLine]]]
+private struct FilmOption: Identifiable {
+    let id: String
+    let lines: [TimedLine]
+    static func list(_ tracks: FilmTracks, _ language: String, _ query: String) -> [FilmOption] {
+        let group = tracks[language] ?? [:]
+        let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        var result: [FilmOption] = []
+        for key in group.keys.sorted() {
+            guard let lines = group[key], let first = lines.first else { continue }
+            let label = "MOV " + key
+            if search.isEmpty || label.localizedCaseInsensitiveContains(search) || first.text.localizedCaseInsensitiveContains(search) {
+                result.append(FilmOption(id: label, lines: lines))
+            }
+        }
+        return result
+    }
+}
 private struct FilmPicker: View {
     let tracks: FilmTracks
+    let close: () -> Void
+    let openSRT: () -> Void
     let choose: (String, [TimedLine]) -> Void
-    @Environment(\.dismiss) private var dismiss
     @State private var language = "ru"
     @State private var query = ""
-    private var keys: [String] {
-        let group = tracks[language] ?? [:]
-        return group.keys.sorted().filter { key in
-            let sample = group[key]?.first?.text ?? ""
-            return query.isEmpty || key.contains(query) || sample.localizedCaseInsensitiveContains(query)
-        }
-    }
+    private var options: [FilmOption] { FilmOption.list(tracks,language,query) }
     var body: some View {
         NavigationStack {
             List {
                 Picker("Язык", selection: $language) {
-                    Text("Русский").tag("ru")
-                    Text("日本語").tag("ja")
+                    Text("Русский (\(tracks["ru"]?.count ?? 0))").tag("ru")
+                    Text("日本語 (\(tracks["ja"]?.count ?? 0))").tag("ja")
                 }.pickerStyle(.segmented)
-                Text(tracks.isEmpty ? "Нужен полный пакет ресурсов. Откройте настройки." : "Таймкоды японской дорожки. Имена указаны по контексту.").font(.footnote).foregroundStyle(.secondary)
-                ForEach(keys, id: \.self) { key in
-                    if let lines = tracks[language]?[key], let first = lines.first {
-                        Button {
-                            choose("MOV " + key, lines)
-                            dismiss()
-                        } label: {
+                if tracks.isEmpty {
+                    Text("Откройте настройки и загрузите полный пакет ресурсов.")
+                } else if options.isEmpty {
+                    Button("Сбросить поиск") { query = "" }
+                } else {
+                    ForEach(options) { option in
+                        Button { choose(option.id, option.lines) } label: {
                             VStack(alignment: .leading, spacing: 5) {
-                                Text("MOV \(key) · \(lines.count) репл.").font(.headline)
-                                Text(first.text).font(.subheadline).lineLimit(2).foregroundStyle(.secondary)
-                            }
-                        }
+                                Text(option.id).font(.headline)
+                                Text(option.lines.first?.text ?? "").font(.subheadline).lineLimit(2).foregroundStyle(.secondary)
+                            }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                        }.buttonStyle(.plain)
                     }
                 }
+                Text("Таймкоды японской дорожки. Имена указаны по контексту.").font(.footnote).foregroundStyle(.secondary)
             }.navigationTitle("Аниме").searchable(text: $query, prompt: "Номер или первая реплика")
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Закрыть") { dismiss() } } }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Закрыть", action: close) }
+                ToolbarItem(placement: .confirmationAction) { Button("Открыть SRT", action: openSRT) }
+            }
         }.tint(rose)
     }
 }
 private struct Cinema: View {
     var initialFilm: String? = nil
     var completedFilm: ((String) -> Void)? = nil
-    @State private var tracks: FilmTracks = [:]
+    private var tracks: FilmTracks { Artwork.story?.films ?? [:] }
     @State private var picking = false
     @State private var loaded = false
     private func loadFilms() {
         guard !loaded else { return }
         loaded = true
-        guard let films = Artwork.story?.films else { return }
-        tracks = films
-        if let initialFilm, let first = films["ru"]?[initialFilm], !first.isEmpty {
+        if let initialFilm, let first = tracks["ru"]?[initialFilm], !first.isEmpty {
             lines = first
             title = "MOV " + initialFilm
-        } else if initialFilm == nil { picking = true }
+        }
     }
-    private var filmSheet: some View {
-        FilmPicker(tracks: tracks) { name, track in
+    private var filmList: some View {
+        FilmPicker(tracks: tracks, close: {
+            if lines.isEmpty { isOpen = false } else { picking = false }
+        }, openSRT: { importing = true }) { name, track in
             reset()
             lines = track
             title = name
+            picking = false
         }
     }
 
@@ -1108,7 +1125,10 @@ private struct Cinema: View {
     }
     private var top: some View {
         HStack {
-            action("chevron.left", "К диалогу") { isOpen = false }
+            action("chevron.left", initialFilm == nil ? "К списку" : "К диалогу") {
+                if initialFilm == nil { reset(); lines = []; picking = false }
+                else { isOpen = false }
+            }
             Spacer()
             Label(status, systemImage: playing ? "play.fill" : (ended ? "checkmark" : "film"))
                 .font(.subheadline.weight(.semibold)).foregroundStyle(rose)
@@ -1150,7 +1170,7 @@ private struct Cinema: View {
             Text(stamp(elapsed) + " / " + stamp(duration)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
         }.padding(.bottom, 8)
     }
-    var body: some View {
+    private var player: some View {
         VStack(spacing: 6) {
             top
             if !started { Text(title).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
@@ -1182,7 +1202,12 @@ private struct Cinema: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(LinearGradient(colors: [ink,.black,.black,ink],startPoint: .top,endPoint: .bottom).ignoresSafeArea())
         .foregroundStyle(.white).tint(rose)
-        .sheet(isPresented: $picking) { filmSheet }
+    }
+    var body: some View {
+        Group {
+            if picking || (initialFilm == nil && lines.isEmpty) { filmList }
+            else { player }
+        }
         .onChange(of: ended) { if $0 { completedFilm?(title) } }
         .onAppear { wasIdleDisabled = UIApplication.shared.isIdleTimerDisabled; loadFilms() }
         .onDisappear { UIApplication.shared.isIdleTimerDisabled = wasIdleDisabled }
@@ -1205,6 +1230,7 @@ private struct Cinema: View {
                 let source = try String(contentsOf: url, encoding: .utf8)
                 lines = try TimedLine.parse(source)
                 title = url.lastPathComponent
+                picking = false
                 reset()
             } catch { failed = true }
         }
