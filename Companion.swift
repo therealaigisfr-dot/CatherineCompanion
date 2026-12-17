@@ -40,7 +40,7 @@ private enum Artwork {
         BoothQuestion.all = BoothQuestion.load()
     }
     static func bytes(_ name: String) -> Data? {
-        if name == "Story/events.json", pack["Story/films.json"] == nil,
+        if name == "Story/events.json", pack["Story/route.json"] == nil,
            let bundled = try? Data(contentsOf: Bundle.main.bundleURL.appendingPathComponent("Assets/" + name)) {
             return bundled
         }
@@ -738,6 +738,7 @@ private struct BoothQuestion: Decodable, Identifiable {
 }
 
 private struct Confessional: View {
+    var picked: ((Int,Int) -> Void)? = nil
     @Binding var isOpen: Bool
     @Environment(\.accessibilityReduceMotion) private var reduced
     @AppStorage("reader.fullMotion") private var fullMotion = false
@@ -754,6 +755,10 @@ private struct Confessional: View {
     private var words: [String] { (english ? q?.en : q?.ru) ?? ["Нет данных", "", ""] }
     private func save(_ index: Int) {
         answers[key] = index
+        if let picked {
+            picked(number, flips.contains(key) ? 1-index : index)
+            isOpen = false
+        }
         UserDefaults.standard.set(answers, forKey: "booth.answers")
         UISelectionFeedbackGenerator().selectionChanged()
     }
@@ -851,7 +856,7 @@ private struct Confessional: View {
                 stage(min(geo.size.width,h * 0.76),h)
             }
             }.ignoresSafeArea()
-            controls.padding(.top, 2).zIndex(2)
+            controls.padding(.top, 2).zIndex(2).onAppear { if picked != nil { searching = true } }
         }
         .accessibilityAction(.escape) { isOpen = false }
         .sheet(isPresented: $searching) { picker }
@@ -1148,6 +1153,9 @@ private struct EventLine: Decodable {
 private struct EventPage: Decodable, Identifiable {
     let id, title: String
     let lines: [EventLine]
+    var next: String? = nil
+    var left: String? = nil
+    var right: String? = nil
 }
 private struct EventSummary: View {
     let page: EventPage
@@ -1175,11 +1183,13 @@ private struct EventSummary: View {
 private struct EventLibrary: View {
     @Binding var open: Bool
     @State private var pages: [EventPage] = []
+    @State private var route: [EventPage] = []
+    @AppStorage("story.resume") private var resume = ""
     @State private var query = ""
     @State private var index = false
     @State private var selected: EventPage?
     private var results: [EventPage] {
-        pages.filter { page in
+        (index || route.isEmpty ? pages : route).filter { page in
             (index || !page.title.isEmpty) && (query.isEmpty || page.id.contains(query) ||
                 page.title.localizedCaseInsensitiveContains(query) || page.lines.contains {
                     $0.source.localizedCaseInsensitiveContains(query) || $0.ru.localizedCaseInsensitiveContains(query)
@@ -1193,10 +1203,13 @@ private struct EventLibrary: View {
                     Text("Перевод").tag(false)
                     Text("Архив EN").tag(true)
                 }.pickerStyle(.segmented)
+                if !index, query.isEmpty, let last = route.first(where: { $0.id == resume }) {
+                    Button("Продолжить · " + last.title) { selected = last }
+                }
                 if pages.isEmpty {
                     Text("Загрузите пакет ресурсов с диалогами в настройках.")
                 } else {
-                    Text(index ? "Спойлеры. Порядок файлов не совпадает с порядком сцен. Встречаются альтернативные реплики." : "Черновик перевода. Между фрагментами есть пропуски. Имена в сцене в кафе определены по контексту.")
+                    Text(index ? "Спойлеры. Порядок файлов не совпадает с порядком сцен. Встречаются альтернативные реплики." : "Черновик. Имена и переходы между сценами предварительные. Сверяйтесь с экраном. Варианты ответов зависят от выбранной верёвки.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 ForEach(results) { page in
@@ -1209,20 +1222,58 @@ private struct EventLibrary: View {
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("К диалогу") { open = false } } }
         }.tint(rose)
         .onAppear {
+            if let data = Artwork.bytes("Story/route.json"),
+               let rows = try? JSONDecoder().decode([EventPage].self, from: data) {
+                route = rows.filter { !$0.lines.isEmpty }
+            }
             if let data = Artwork.bytes("Story/events.json"),
                let rows = try? JSONDecoder().decode([EventPage].self, from: data) {
                 pages = rows.filter { !$0.lines.isEmpty }
             }
         }
         .fullScreenCover(item: $selected) { page in
-            EventReader(page: page, archive: index) { selected = nil }
+            StorySession(current: page, archive: index, route: route) { selected = nil }
         }
+    }
+}
+private struct StorySession: View {
+    @State var current: EventPage
+    let archive: Bool
+    let route: [EventPage]
+    let close: () -> Void
+    var body: some View {
+        EventReader(page: current, archive: archive, route: route, jump: { current = $0 }, close: close).id(current.id)
     }
 }
 private struct EventReader: View {
     let page: EventPage
     let archive: Bool
+    let route: [EventPage]
+    let jump: (EventPage) -> Void
     let close: () -> Void
+    @State private var ropes = false
+    @State private var movie = false
+    @State private var destination: EventPage?
+    @State private var footerHeight: CGFloat = 62
+    @Environment(\.accessibilityReduceTransparency) private var opaque
+    @AppStorage("story.resume") private var resume = ""
+    private var following: EventPage? { route.first { $0.id == page.next } }
+    private var isQuestion: Bool { page.left != nil && page.right != nil }
+    private var routeKey: String { "story.choice." + page.id }
+    private var nextLabel: String { following?.title ?? "К списку сцен" }
+    private func select(_ number: Int, _ side: Int) {
+        let target = side == 0 ? page.left : page.right
+        destination = route.first { $0.id == target }
+        UserDefaults.standard.set([number, side], forKey: routeKey)
+    }
+    private func showEnd(_ proxy: ScrollViewProxy) {
+        DispatchQueue.main.async {
+            withAnimation(reduced && !full ? nil : .easeOut(duration: 0.22)) {
+                proxy.scrollTo("end", anchor: .bottom)
+            }
+        }
+    }
+
     @AppStorage("reader.swipe") private var swipe = false
     @AppStorage("portraits") private var portraits = true
     @AppStorage("largeText") private var large = false
@@ -1241,7 +1292,9 @@ private struct EventReader: View {
         UserDefaults.standard.set(cursor, forKey: key)
     }
     private func row(_ item: EventLine, _ active: Bool) -> some View {
-        let mine = item.speaker == "Винсент"
+        let mine = item.speaker.hasPrefix("Винсент")
+        let fill = mine ? Color(red: 0.33,green: 0.12,blue: 0.22) : ink
+        let shape = RoundedRectangle(cornerRadius: 23, style: .continuous)
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 if !item.speaker.isEmpty {
@@ -1253,55 +1306,98 @@ private struct EventReader: View {
                 if archive { Text(item.key).font(.caption.monospaced()).foregroundStyle(.secondary) }
             }.frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
             Text(archive || original ? item.source : item.ru).font(large ? .title2 : .body).fixedSize(horizontal: false,vertical: true)
-        }.padding(16).background(mine ? Color(red: 0.33,green: 0.12,blue: 0.22) : ink, in: RoundedRectangle(cornerRadius: 22))
+            .foregroundStyle(.white).lineSpacing(4)
+        }.padding(.horizontal,17).padding(.vertical,14)
+        .background(fill.opacity(opaque ? 1 : (active ? 0.92 : 0.78)), in: shape)
+        .overlay(shape.strokeBorder(active ? rose.opacity(0.42) : .white.opacity(0.12)))
         .padding(mine ? .leading : .trailing, 40)
         .modifier(ArrivalMotion(mine: mine, enabled: active, reduce: reduced && !full))
     }
-    var body: some View {
+    private var header: some View {
+        HStack {
+            Button(action: close) { Image(systemName: "chevron.left").frame(width: 26,height: 26) }.accessibilityLabel("К списку")
+            VStack {
+                Text(page.title.isEmpty ? page.id : page.title).font(.headline).lineLimit(2).minimumScaleFactor(0.7)
+                Text("\(cursor + 1) / \(lines.count)").font(.caption.monospacedDigit())
+            }.frame(maxWidth: .infinity).shadow(radius: 3)
+            Button { movie = true } label: { Image(systemName: "film") }.accessibilityLabel("Аниме")
+            if !archive { Button(original ? "RU" : "EN") { original.toggle() } }
+            Button { move(-1) } label: { Image(systemName: "arrow.uturn.backward") }.disabled(cursor == 0).accessibilityLabel("Назад")
+        }.readerControls().padding(.horizontal,12).padding(.vertical,4)
+    }
+    @ViewBuilder private var footer: some View {
+        if cursor + 1 >= lines.count {
+            Button {
+                if !archive && isQuestion { ropes = true }
+                else if !archive, let next = following { jump(next) }
+                else { close() }
+            } label: {
+                VStack(spacing: 3) {
+                    if !archive && following != nil { Text("Следующая сцена").font(.caption.bold()) }
+                    Text(isQuestion && !archive ? "Выбрать вопрос" : nextLabel).font(.headline)
+                }.padding(6)
+            }.buttonStyle(.borderedProminent).tint(rose).foregroundStyle(ink).padding(6)
+        } else {
+            Text(swipe ? "Потяните вверх" : "Коснитесь, чтобы продолжить")
+                .font(.subheadline).padding(12).background(.thinMaterial,in: Capsule()).padding(4).allowsHitTesting(false)
+        }
+    }
+    private func transcript(_ proxy: ScrollViewProxy, _ box: GeometryProxy) -> some View {
         let items = lines
-        return VStack(spacing: 0) {
-            HStack {
-                Button(action: close) { Image(systemName: "chevron.left").frame(width: 26,height: 26) }.accessibilityLabel("К списку")
-                Spacer()
-                VStack {
-                    Text(page.title.isEmpty ? page.id : page.title).font(.headline)
-                    Text("\(cursor + 1) / \(items.count)").font(.caption.monospacedDigit())
-                }
-                Spacer()
-                if !archive { Button(original ? "RU" : "EN") { original.toggle() } }
-                Button { move(-1) } label: { Image(systemName: "arrow.uturn.backward") }.disabled(cursor == 0).accessibilityLabel("Назад")
-            }.readerControls().padding(.horizontal, 12)
+        return ScrollView {
+            VStack(spacing: 0) {
+                VStack(spacing: 14) {
+                    ForEach(0..<min(cursor+1,items.count),id: \.self) { i in row(items[i],i == cursor) }
+                }.padding(.horizontal,12).padding(.vertical,12)
+                 .frame(maxWidth: .infinity,minHeight: max(0,box.size.height-footerHeight),alignment: .top)
+                Color.clear.frame(height: footerHeight + box.safeAreaInsets.bottom).id("end")
+            }
+            .background(GeometryReader { g in Color.clear.preference(key: BottomEdge.self,value: g.frame(in: .named("story")).maxY) })
+            .contentShape(Rectangle()).onTapGesture {
+                if !bottom { showEnd(proxy) } else if !swipe { move(1) }
+            }
+        }.coordinateSpace(name: "story")
+        .onPreferenceChange(BottomEdge.self) { bottom = $0 <= box.size.height + box.safeAreaInsets.bottom + 34 }
+        .simultaneousGesture(DragGesture(minimumDistance: 8).onChanged { _ in
+            if canPull == nil { canPull = bottom }
+        }.onEnded { drag in
+            if swipe && canPull == true && -drag.translation.height > max(55,abs(drag.translation.width)) { move(1) }
+            canPull = nil
+        })
+        .onAppear { showEnd(proxy) }
+        .onChange(of: cursor) { _ in showEnd(proxy) }
+        .onChange(of: footerHeight) { _ in showEnd(proxy) }
+        .onChange(of: original) { _ in if bottom { showEnd(proxy) } }
+        .onChange(of: box.size) { _ in if bottom { showEnd(proxy) } }
+        .ignoresSafeArea(.container, edges: .bottom)
+    }
+    var body: some View {
+        VStack(spacing: 0) {
+            header
             ScrollViewReader { proxy in
-                GeometryReader { box in
-                    ScrollView {
-                        VStack(spacing: 14) {
-                            ForEach(0..<min(cursor+1, items.count), id: \.self) { i in row(items[i],i == cursor) }
-                            Color.clear.frame(height: 2).id("end")
-                        }.padding(16).frame(maxWidth: 660).frame(maxWidth: .infinity,minHeight: box.size.height,alignment: .top)
-                        .background(GeometryReader { g in Color.clear.preference(key: BottomEdge.self,value: g.frame(in: .named("story")).maxY) })
-                        .contentShape(Rectangle()).onTapGesture { if !swipe { move(1) } }
-                    }.coordinateSpace(name: "story")
-                    .onPreferenceChange(BottomEdge.self) { bottom = $0 <= box.size.height + 34 }
-                    .simultaneousGesture(DragGesture(minimumDistance: 8).onChanged { _ in
-                        if canPull == nil { canPull = bottom }
-                    }.onEnded { drag in
-                        if swipe && canPull == true && -drag.translation.height > max(55,abs(drag.translation.width)) { move(1) }
-                        canPull = nil
-                    })
-                    .onChange(of: cursor) { _ in
-                        DispatchQueue.main.async { withAnimation(reduced && !full ? nil : .easeOut(duration: 0.25)) { proxy.scrollTo("end",anchor: .bottom) } }
+                ZStack(alignment: .bottom) {
+                    GeometryReader { box in transcript(proxy,box) }
+                    footer.background(GeometryReader { g in Color.clear.preference(key: FooterHeight.self,value: g.size.height) })
+                        .onPreferenceChange(FooterHeight.self) { if $0 > 0 && abs(footerHeight-$0) > 0.5 { footerHeight = $0 } }
+                        .opacity(bottom ? 1 : 0).allowsHitTesting(bottom && cursor+1 >= lines.count).accessibilityHidden(!bottom)
+                    if !bottom {
+                        Button { showEnd(proxy) } label: { Image(systemName:"arrow.down").padding(12).background(.regularMaterial,in: Circle()) }
+                        .accessibilityLabel("К последней реплике").padding(6)
                     }
                 }
             }
-            if cursor + 1 >= items.count {
-                Button("К списку сцен", action: close).buttonStyle(.borderedProminent).tint(rose).foregroundStyle(ink).padding(8)
-            } else {
-                Text(swipe ? "Потяните вверх" : "Коснитесь, чтобы продолжить").font(.subheadline).frame(maxWidth: .infinity,minHeight: 50).contentShape(Rectangle()).onTapGesture { if !swipe { move(1) } }
-            }
-        }.background {
+        }.foregroundStyle(.white).background {
             GeometryReader { box in
-                art("Background/background").resizable().scaledToFill().frame(width: box.size.width,height: box.size.height).clipped().overlay(.black.opacity(0.52))
+                art("Background/background").resizable().scaledToFill().frame(width: box.size.width,height: box.size.height).clipped()
+                    .overlay(LinearGradient(colors: [.black.opacity(0.64),.black.opacity(0.16),.black.opacity(0.62)],startPoint: .top,endPoint: .bottom))
             }.ignoresSafeArea().allowsHitTesting(false)
-        }.onAppear { cursor = min(max(0,UserDefaults.standard.integer(forKey: key)),max(0,items.count-1)) }
+        }.onAppear {
+            cursor = min(max(0,UserDefaults.standard.integer(forKey:key)),max(0,lines.count-1))
+            if !archive { resume = page.id }
+        }
+        .fullScreenCover(isPresented: $movie) { Cinema(isOpen: $movie) }
+        .fullScreenCover(isPresented: $ropes,onDismiss: {
+            if let target = destination { jump(target) }
+        }) { Confessional(picked: select, isOpen: $ropes) }
     }
 }
