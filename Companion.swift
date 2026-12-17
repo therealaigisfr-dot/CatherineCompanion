@@ -1156,6 +1156,7 @@ private struct EventLine: Decodable {
 private struct EventPage: Decodable, Identifiable {
     let id, title: String
     let lines: [EventLine]
+    var choices: [String]? = nil
     var film: String? = nil
     var next: String? = nil
     var left: String? = nil
@@ -1194,7 +1195,7 @@ private struct EventLibrary: View {
     @State private var selected: EventPage?
     private var results: [EventPage] {
         (index || route.isEmpty ? pages : route).filter { page in
-            (index || !page.title.isEmpty) && (query.isEmpty || page.id.contains(query) ||
+            (index || (!page.title.isEmpty && !page.id.hasPrefix("decision/"))) && (query.isEmpty || page.id.contains(query) ||
                 page.title.localizedCaseInsensitiveContains(query) || page.lines.contains {
                     $0.source.localizedCaseInsensitiveContains(query) || $0.ru.localizedCaseInsensitiveContains(query)
                 })
@@ -1213,7 +1214,7 @@ private struct EventLibrary: View {
                 if pages.isEmpty {
                     Text("Загрузите пакет ресурсов с диалогами в настройках.")
                 } else {
-                    Text(index ? "Спойлеры. Порядок файлов не совпадает с порядком сцен. Встречаются альтернативные реплики." : "Черновик. Имена и переходы между сценами предварительные. Сверяйтесь с экраном. Варианты ответов зависят от выбранной верёвки.")
+                    Text(index ? "Спойлеры. EVT — порядок вызовов внутри сцены, включая разные ветки. Ниже — исходные файлы." : "Черновик. Имена и переходы между сценами предварительные. Сверяйтесь с экраном. Варианты ответов зависят от выбранной верёвки.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 ForEach(results) { page in
@@ -1233,6 +1234,10 @@ private struct EventLibrary: View {
             if let data = Artwork.bytes("Story/events.json"),
                let rows = try? JSONDecoder().decode([EventPage].self, from: data) {
                 pages = rows.filter { !$0.lines.isEmpty }
+                if let file = Artwork.bytes("Story/timeline.json"),
+                   let events = try? JSONDecoder().decode([EventPage].self, from: file) {
+                    pages.insert(contentsOf: events.filter { !$0.lines.isEmpty }, at: 0)
+                }
             }
         }
         .fullScreenCover(item: $selected) { page in
@@ -1298,6 +1303,21 @@ private struct EventReader: View {
         cursor = target
         UserDefaults.standard.set(cursor, forKey: key)
     }
+    @ViewBuilder private var inlineAnswers: some View {
+        if let choices = page.choices, choices.count == 2 {
+            ForEach(0..<2, id: \.self) { n in
+                Button {
+                    let key = n == 0 ? page.left : page.right
+                    if let target = route.first(where: { $0.id == key }) {
+                        UserDefaults.standard.set(n,forKey: routeKey)
+                        jump(target)
+                    }
+                } label: {
+                    Text(choices[n]).font(.headline).frame(maxWidth: .infinity, minHeight: 44)
+                }.buttonStyle(.bordered).tint(rose)
+            }
+        }
+    }
     private func row(_ item: EventLine, _ active: Bool) -> some View {
         let mine = item.speaker.hasPrefix("Винсент")
         let fill = mine ? Color(red: 0.33,green: 0.12,blue: 0.22) : ink
@@ -1314,6 +1334,7 @@ private struct EventReader: View {
             }.frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
             Text(archive || original ? item.source : item.ru).font(large ? .title2 : .body).fixedSize(horizontal: false,vertical: true)
             .foregroundStyle(.white).lineSpacing(4)
+            if active && cursor + 1 == lines.count && !archive { inlineAnswers }
         }.padding(.horizontal,17).padding(.vertical,14)
         .background(fill.opacity(opaque ? 1 : (active ? 0.92 : 0.78)), in: shape)
         .overlay(shape.strokeBorder(active ? rose.opacity(0.42) : .white.opacity(0.12)))
@@ -1333,7 +1354,9 @@ private struct EventReader: View {
         }.readerControls().padding(.horizontal,12).padding(.vertical,4)
     }
     @ViewBuilder private var footer: some View {
-        if cursor + 1 >= lines.count {
+        if cursor + 1 >= lines.count && page.choices != nil {
+            Color.clear.frame(height: 8).allowsHitTesting(false)
+        } else if cursor + 1 >= lines.count {
             Button {
                 if !archive && isQuestion { ropes = true }
                 else if !archive, let next = following { jump(next) }
