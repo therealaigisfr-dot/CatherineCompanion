@@ -5,7 +5,7 @@ check=$(mktemp -d)
 trap 'rm -rf "$check"' EXIT
 echo 'import Foundation' > "$check/test.swift"
 sed -n '/^private struct TimedLine: Decodable {/,/^}/p' Companion.swift >> "$check/test.swift"
-sed -n '/^private typealias FilmTracks/p; /^private struct FilmOption:/,/^}/p; /^private struct EventLine:/,/^}/p; /^private struct EventPage:/,/^}/p; /^private struct StoryData {/,/^}/p' Companion.swift >> "$check/test.swift"
+sed -n '/^private struct ReadingPoint:/,/^}/p; /^private typealias FilmTracks/p; /^private struct FilmOption:/,/^}/p; /^private struct EventLine:/,/^}/p; /^private struct EventPage:/,/^}/p; /^private struct StoryData {/,/^}/p' Companion.swift >> "$check/test.swift"
 cat >> "$check/test.swift" <<'TEST'
 private let cues = try TimedLine.parse("1\r\n00:00:08,100 --> 00:00:10,500\r\nТест\r\nдва\r\n\r\n2\r\n00:00:11,100 --> 00:00:12,100\r\nСледующая")
 precondition(cues.count == 2 && cues[0].start == 0 && cues[0].text == "Тест\nдва")
@@ -32,6 +32,19 @@ precondition(FilmOption.list(fixture,"ru","MOV 002").first?.lines.count == 2)
 precondition(FilmOption.list(fixture,"ru","тест").count == 18)
 precondition(FilmOption.list(fixture,"ja","").count == 1)
 precondition(FilmOption.list(fixture,"ru","no match").isEmpty)
+private let more = try TimedLine.parse("WEBVTT\n\n00:01.000 --> 00:04.000 align:start\n<v Рин>Да &amp; нет</v>\n\n00:04.500 --> 00:05.500\nКонец")
+precondition(more.count == 2 && more[0].text == "Да & нет" && more[0].speaker == "Рин")
+precondition(FilmOption.list(fixture,"ru","Следующая").first?.match == 1)
+precondition(FilmOption.list(fixture,"ru","MOV002").first?.id == "MOV 002")
+precondition(FilmOption.list(fixture,"ru","поезд",["002":"Поезд"]).count == 1)
+precondition(abs(FilmOption.step(cues,0,true)-3) < 0.001 && FilmOption.step(cues,3,false) == 0)
+private let page = library!.route[0]
+precondition(ReadingPoint.locate(page,false," да ")?.line == 0)
+precondition(ReadingPoint.locate(page,true,"yes")?.line == 0)
+precondition(ReadingPoint.locate(page,false,"missing") == nil)
+files["Story/films.json"] = Data(#"{"ru":{"01":[{"start":2,"end":1,"speaker":"","text":"bad"}]}}"#.utf8)
+precondition(StoryData(files,"bad order") == nil)
+print("Deep links, cue stepping, VTT and pack validation checks passed")
 print("Film list checks passed")
 print("Story import and branch checks passed")
 print("Cue timing and speaker checks passed")
@@ -41,6 +54,13 @@ app=Payload/Companion.app
 mkdir -p "$app"
 if [[ -d Assets ]]; then
 cp -R Assets "$app/"
+python3 - <<'PYPLIST'
+from pathlib import Path
+import plistlib
+p = Path('Assets/Story')
+if p.is_dir():
+    Path('Payload/Companion.app/Story.plist').write_bytes(plistlib.dumps({'Story/'+f.name:f.read_bytes() for f in p.glob('*.json')},fmt=plistlib.FMT_BINARY))
+PYPLIST
 for size in 120 152 167 180; do
   sips -z "$size" "$size" "Assets/App Icon/appicon.png" --out "$app/Icon$size.png"
 done
@@ -50,7 +70,7 @@ xcrun --sdk iphoneos swiftc -parse-as-library -target arm64-apple-ios16.0 -sdk "
 python3 - <<'PY'
 import plistlib
 with open('Payload/Companion.app/Info.plist','wb') as f:
-    plistlib.dump(dict(CFBundleIdentifier='app.catherinecompanion.reader',CFBundleName='Companion',CFBundleExecutable='Companion',CFBundlePackageType='APPL',CFBundleIcons={'CFBundlePrimaryIcon':{'CFBundleIconFiles':['Icon120','Icon180']}}, **{'CFBundleIcons~ipad':{'CFBundlePrimaryIcon':{'CFBundleIconFiles':['Icon152','Icon167']}}},CFBundleVersion='19',CFBundleShortVersionString='0.2.5',CFBundleInfoDictionaryVersion='6.0',CFBundleSupportedPlatforms=['iPhoneOS'],UIDeviceFamily=[1,2],MinimumOSVersion='16.0',LSRequiresIPhoneOS=True,UILaunchScreen={},UISupportedInterfaceOrientations=['UIInterfaceOrientation'+x for x in ('Portrait','LandscapeLeft','LandscapeRight','PortraitUpsideDown')]), f)
+    plistlib.dump(dict(CFBundleIdentifier='app.catherinecompanion.reader',CFBundleName='Companion',CFBundleExecutable='Companion',CFBundlePackageType='APPL',CFBundleIcons={'CFBundlePrimaryIcon':{'CFBundleIconFiles':['Icon120','Icon180']}}, **{'CFBundleIcons~ipad':{'CFBundlePrimaryIcon':{'CFBundleIconFiles':['Icon152','Icon167']}}},CFBundleVersion='20',CFBundleShortVersionString='0.3.0',CFBundleInfoDictionaryVersion='6.0',CFBundleSupportedPlatforms=['iPhoneOS'],UIDeviceFamily=[1,2],MinimumOSVersion='16.0',LSRequiresIPhoneOS=True,UILaunchScreen={},UISupportedInterfaceOrientations=['UIInterfaceOrientation'+x for x in ('Portrait','LandscapeLeft','LandscapeRight','PortraitUpsideDown')]), f)
 PY
 plutil -lint "$app/Info.plist"
 lipo "$app/Companion" -verify_arch arm64

@@ -22,10 +22,23 @@ private struct StoryData {
         guard ids.count == route.count, route.contains(where: { $0.start == true }) else { return nil }
         for p in route {
             if !p.lines.contains(where: { !$0.ru.isEmpty }) { return nil }
+            if let choices = p.choices, choices.count != 2 || p.left == nil { return nil }
+            if p.next != nil && p.left != nil { return nil }
             if let film = p.film, ru[film]?.isEmpty != false { return nil }
             if (p.left == nil) != (p.right == nil) { return nil }
             for link in [p.next,p.left,p.right].compactMap({ $0 }) {
                 if !ids.contains(link) { return nil }
+            }
+        }
+        for group in films.values {
+            for track in group.values {
+                var last = 0.0
+                guard !track.isEmpty else { return nil }
+                for cue in track {
+                    guard cue.start >= last, cue.end > cue.start, cue.end <= 360000,
+                          !cue.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                    last = cue.start
+                }
             }
         }
         var ordered: [EventPage] = []
@@ -190,7 +203,7 @@ private extension View {
 }
 
 private enum Panel: String, Identifiable, CaseIterable {
-    case scenes = "Выбор главы", branches = "Ветки", progress = "Прогресс", guide = "Как пользоваться", settings = "Настройки"
+    case scenes = "Главы демо", branches = "Ветки демо", progress = "Прогресс демо", guide = "Как пользоваться", settings = "Настройки"
     var id: String { rawValue }
     var symbol: String {
         switch self {
@@ -299,7 +312,7 @@ private struct Reader: View {
     @AppStorage("largeText") private var large = false
     @AppStorage("portraits") private var portraits = true
     @State private var menu = false
-    @State private var archiveOpen = false
+    @State private var archiveOpen = Artwork.story != nil
     @State private var cinemaOpen = false
     @State private var boothOpen = false
     @State private var panel: Panel?
@@ -676,19 +689,19 @@ private struct Reader: View {
                 Button { menu = false; archiveOpen = true } label: {
                     Label("Сюжет · Перевод", systemImage: "text.book.closed").frame(maxWidth: .infinity, minHeight: 52, alignment: .leading).foregroundStyle(rose)
                 }
-                Text("ДЕМО · " + releaseName).font(.caption.bold()).tracking(2).foregroundStyle(rose)
-                Button { toggleMenu() } label: {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Текущая глава").font(.caption).foregroundStyle(.secondary)
-                        Text(current.name).font(.headline)
-                        ProgressView(value: Double(line + 1), total: Double(current.lines.count))
-                    }.padding(14).background(rose.opacity(0.13), in: RoundedRectangle(cornerRadius: 16))
-                }.padding(.vertical, 14)
                 Button { menu = false; cinemaOpen = true } label: {
                     Label("Аниме · Автопоказ", systemImage: "film").frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
                 }
                 Button { menu = false; boothOpen = true } label: {
                     Label("Исповедальня", systemImage: "questionmark.circle").frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
+                }
+                Divider()
+                Text("ДЕМО · " + releaseName).font(.caption.bold()).tracking(2).foregroundStyle(rose)
+                Button { toggleMenu() } label: {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(current.name).font(.headline)
+                        ProgressView(value: Double(line + 1), total: Double(current.lines.count))
+                    }.padding(14).background(rose.opacity(0.13), in: RoundedRectangle(cornerRadius: 16))
                 }
                 ForEach(Panel.allCases) { item in
                     Button {
@@ -736,6 +749,8 @@ private struct Reader: View {
             List {
                 Text("Коснитесь экрана или включите свайп вверх в настройках. Выберите ответ под репликой. Прокрутите вверх, чтобы перечитать диалог. Кнопка внизу вернёт вас к последней реплике. Стрелка вверху отменяет последний шаг.")
                 Text("Нажмите большую кнопку с названием главы, чтобы продолжить. Решения можно изменить в меню «Ветки».")
+                Text("«Сюжет» открывается при запуске. Чтобы найти нужное место, введите часть реплики. В самом диалоге нажмите на название сцены, чтобы выбрать реплику или поставить закладку.")
+                Text("В аниме коснитесь экрана при первой реплике. Если текст отстаёт, нажмите +0,5 с или перейдите к нужной фразе через список. При сворачивании показ приостановится.")
                 Text("Демо содержит три вымышленные сцены. Позиция сохраняется на устройстве.")
             }
         case .settings:
@@ -948,6 +963,7 @@ private struct TimedLine: Decodable {
     ]
     static func seconds(_ raw: String) -> Double? {
         let parts = raw.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".").components(separatedBy: ":")
+        if parts.count == 2 { return seconds("00:" + raw) }
         guard parts.count == 3, let h = Int(parts[0]), let m = Int(parts[1]), let s = Double(parts[2]),
               (0...99).contains(h), (0..<60).contains(m), s >= 0, s < 60 else { return nil }
         return Double(h * 3600 + m * 60) + s
@@ -955,15 +971,16 @@ private struct TimedLine: Decodable {
     static func parse(_ source: String) throws -> [TimedLine] {
         var rows: [TimedLine] = []
         var block: [String] = []
-        let normalized = source.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        let normalized = source.replacingOccurrences(of: "\u{feff}", with: "").replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         for raw in normalized.components(separatedBy: "\n") + [""] {
             let line = raw.trimmingCharacters(in: .whitespaces)
             if !line.isEmpty { block.append(line); continue }
             guard !block.isEmpty else { continue }
             defer { block.removeAll() }
+            if block[0].hasPrefix("WEBVTT") || block[0].hasPrefix("NOTE ") || block[0] == "NOTE" || block[0] == "STYLE" { continue }
             guard let i = block.firstIndex(where: { $0.contains("-->") }) else { throw CocoaError(.fileReadCorruptFile) }
             let parts = block[i].components(separatedBy: "-->")
-            guard parts.count == 2, let a = seconds(parts[0]), let b = seconds(parts[1]), b > a,
+            guard parts.count == 2, let a = seconds(parts[0]), let finish = parts[1].split(whereSeparator: { $0.isWhitespace }).first, let b = seconds(String(finish)), b > a,
                   i + 1 < block.count, rows.count < 5000 else { throw CocoaError(.fileReadCorruptFile) }
             var text = block.dropFirst(i+1).joined(separator: "\n")
             var speaker = ""
@@ -978,6 +995,8 @@ private struct TimedLine: Decodable {
             }
             text = text
                 .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+            text = text.replacingOccurrences(of: "&lt;", with: "<").replacingOccurrences(of: "&gt;", with: ">")
+                .replacingOccurrences(of: "&amp;", with: "&").trimmingCharacters(in: .whitespacesAndNewlines)
             if !text.isEmpty { rows.append(TimedLine(a,b,text,speaker)) }
         }
         rows.sort { $0.start < $1.start }
@@ -990,29 +1009,62 @@ private typealias FilmTracks = [String: [String: [TimedLine]]]
 private struct FilmOption: Identifiable {
     let id: String
     let lines: [TimedLine]
-    static func list(_ tracks: FilmTracks, _ language: String, _ query: String) -> [FilmOption] {
+    let match: Int?
+    let name: String
+    static func list(_ tracks: FilmTracks, _ language: String, _ query: String, _ titles: [String:String] = [:]) -> [FilmOption] {
         let group = tracks[language] ?? [:]
         let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
         var result: [FilmOption] = []
         for key in group.keys.sorted() {
-            guard let lines = group[key], let first = lines.first else { continue }
+            guard let lines = group[key], !lines.isEmpty else { continue }
             let label = "MOV " + key
-            if search.isEmpty || label.localizedCaseInsensitiveContains(search) || first.text.localizedCaseInsensitiveContains(search) {
-                result.append(FilmOption(id: label, lines: lines))
+            let name = titles[key] ?? ""
+            var match: Int?
+            if !search.isEmpty && !label.localizedCaseInsensitiveContains(search) &&
+                !("MOV" + key).localizedCaseInsensitiveContains(search) && !name.localizedCaseInsensitiveContains(search) {
+                match = lines.firstIndex { $0.text.localizedCaseInsensitiveContains(search) || $0.speaker.localizedCaseInsensitiveContains(search) }
+                if match == nil { continue }
             }
+            result.append(FilmOption(id: label, lines: lines, match: match, name: name))
         }
         return result
     }
+    static func step(_ cues: [TimedLine], _ position: Double, _ forward: Bool) -> Double {
+        if forward { return cues.first(where: { $0.start > position + 0.04 })?.start ?? cues.last?.start ?? 0 }
+        let current = cues.lastIndex(where: { $0.start <= position + 0.04 }) ?? 0
+        return current > 0 ? cues[current-1].start : 0
+    }
 }
+
 private struct FilmPicker: View {
     let tracks: FilmTracks
     let close: () -> Void
     let openSRT: () -> Void
-    let choose: (String, [TimedLine]) -> Void
+    let choose: (FilmOption, String) -> Void
     @State private var language = "ru"
     @State private var query = ""
-    private var options: [FilmOption] { FilmOption.list(tracks,language,query) }
+    private var options: [FilmOption] {
+        var titles = [String:String]()
+        for row in Artwork.story?.route ?? [] {
+            if let id = row.film { titles[id] = row.title.components(separatedBy: " · ").last ?? "" }
+        }
+        return FilmOption.list(tracks,language,query,titles)
+    }
+    private func row(_ option: FilmOption) -> some View {
+        Button { choose(option, language) } label: {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    Text(option.id).font(.caption.bold().monospacedDigit()).foregroundStyle(rose)
+                    Spacer()
+                    Text("\(option.lines.count) репл.").font(.caption).foregroundStyle(.secondary)
+                }
+                if !option.name.isEmpty { Text(option.name).font(.headline) }
+                Text(option.lines[option.match ?? 0].text).font(.subheadline).lineLimit(2).foregroundStyle(.secondary)
+            }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle()).padding(.vertical,4)
+        }.buttonStyle(.plain)
+    }
     var body: some View {
+        let items = options
         NavigationStack {
             List {
                 Picker("Язык", selection: $language) {
@@ -1021,30 +1073,27 @@ private struct FilmPicker: View {
                 }.pickerStyle(.segmented)
                 if tracks.isEmpty {
                     Text("Откройте настройки и загрузите полный пакет ресурсов.")
-                } else if options.isEmpty {
+                } else if items.isEmpty {
+                    Text("Нет совпадений").foregroundStyle(.secondary)
                     Button("Сбросить поиск") { query = "" }
                 } else {
-                    ForEach(options) { option in
-                        Button { choose(option.id, option.lines) } label: {
-                            VStack(alignment: .leading, spacing: 5) {
-                                Text(option.id).font(.headline)
-                                Text(option.lines.first?.text ?? "").font(.subheadline).lineLimit(2).foregroundStyle(.secondary)
-                            }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                        }.buttonStyle(.plain)
-                    }
+                    ForEach(items) { option in row(option) }
                 }
                 Text("Таймкоды японской дорожки. Имена указаны по контексту.").font(.footnote).foregroundStyle(.secondary)
-            }.navigationTitle("Аниме").searchable(text: $query, prompt: "Номер или первая реплика")
+            }.navigationTitle("Аниме").searchable(text: $query, prompt: "Номер, название, персонаж или фраза")
+            .onChange(of: language) { _ in query = "" }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Закрыть", action: close) }
-                ToolbarItem(placement: .confirmationAction) { Button("Открыть SRT", action: openSRT) }
+                ToolbarItem(placement: .confirmationAction) { Button("SRT / VTT", action: openSRT) }
             }
         }.tint(rose)
     }
 }
+
 private struct Cinema: View {
     var initialFilm: String? = nil
     var completedFilm: ((String) -> Void)? = nil
+    var initialCue: Int? = nil
     private var tracks: FilmTracks { Artwork.story?.films ?? [:] }
     @State private var picking = false
     @State private var loaded = false
@@ -1052,18 +1101,14 @@ private struct Cinema: View {
         guard !loaded else { return }
         loaded = true
         if let initialFilm, let first = tracks["ru"]?[initialFilm], !first.isEmpty {
-            lines = first
-            title = "MOV " + initialFilm
+            setTrack("MOV " + initialFilm, first, "ru", initialCue)
         }
     }
     private var filmList: some View {
         FilmPicker(tracks: tracks, close: {
             if lines.isEmpty { isOpen = false } else { picking = false }
-        }, openSRT: { importing = true }) { name, track in
-            reset()
-            lines = track
-            title = name
-            picking = false
+        }, openSRT: { importing = true }) { item, language in
+            setTrack(item.id, item.lines, language, item.match)
         }
     }
 
@@ -1078,7 +1123,83 @@ private struct Cinema: View {
     @State private var importing = false
     @State private var failed = false
     @State private var wasIdleDisabled = false
-    private var duration: Double { lines.map(\.end).max() ?? 0 }
+    @AppStorage("film.speed") private var rate: Double = 1
+    @State private var duration = 0.0
+    @State private var showCues = false
+    @State private var trackKey: String?
+    @State private var bookmark: Double?
+    private func remember() {
+        guard let trackKey, started else { return }
+        if ended { resetBookmark(); return }
+        if elapsed > 0 {
+            UserDefaults.standard.set(elapsed, forKey: trackKey)
+            bookmark = elapsed
+        }
+    }
+    private func resetBookmark() {
+        if let trackKey { UserDefaults.standard.removeObject(forKey: trackKey) }
+        bookmark = nil
+    }
+    private func setTrack(_ name: String, _ track: [TimedLine], _ language: String?, _ cue: Int?) {
+        remember()
+        anchor = nil
+        resetBookmark()
+        started = false
+        picking = false
+        lines = track
+        title = name
+        let length = track.map(\.end).max() ?? 0
+        duration = length
+        trackKey = language.map { "film." + $0 + "." + name }
+        let old = trackKey.map { UserDefaults.standard.double(forKey: $0) } ?? 0
+        bookmark = old > 0 && old < length ? old : nil
+        let point = cue.flatMap { track.indices.contains($0) ? track[$0].start : nil } ?? 0
+        elapsed = point
+        base = point
+        started = point > 0
+    }
+    private func step(_ direction: Int) {
+        sync()
+        seek(FilmOption.step(lines, elapsed, direction > 0))
+    }
+    private var cueSheet: some View {
+        NavigationStack {
+            ScrollViewReader { proxy in
+                List {
+                    Section("Скорость автопоказа") {
+                        Picker("Скорость", selection: $rate) {
+                            Text("0,75×").tag(0.75)
+                            Text("0,9×").tag(0.9)
+                            Text("1×").tag(1.0)
+                            Text("1,1×").tag(1.1)
+                            Text("1,25×").tag(1.25)
+                        }.pickerStyle(.segmented)
+                        Button("К первой реплике") { reset(); showCues = false }
+                    }
+                    Section("Нажмите на реплику, затем продолжите показ") {
+                        ForEach(lines.indices, id: \.self) { i in
+                            let cue = lines[i]
+                            Button {
+                                started = true
+                                seek(cue.start)
+                                showCues = false
+                            } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(stamp(cue.start) + "  " + cue.speaker).font(.caption.monospacedDigit()).foregroundStyle(rose)
+                                    Text(cue.text)
+                                }.frame(maxWidth: .infinity, alignment: .leading)
+                            }.buttonStyle(.plain).id(i)
+                             .listRowBackground(cue.start <= elapsed && elapsed < cue.end ? rose.opacity(0.18) : Color.clear)
+                        }
+                    }
+                }.onAppear {
+                    if let i = lines.lastIndex(where: { $0.start <= elapsed }), i > 3 { proxy.scrollTo(i, anchor: .center) }
+                }
+            }.navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("Готово") { showCues = false } }
+        }.tint(rose)
+    }
+
     private var playing: Bool { anchor != nil }
     private var ended: Bool { started && elapsed >= duration }
     private var now: Double { ProcessInfo.processInfo.systemUptime }
@@ -1088,12 +1209,12 @@ private struct Cinema: View {
     }
     private func sync() {
         guard let anchor else { return }
-        elapsed = min(duration, base + (now - anchor))
+        elapsed = min(duration, base + (now - anchor) * rate)
         if elapsed >= duration { self.anchor = nil }
     }
     private func toggle() {
         if playing { sync(); anchor = nil; return }
-        if ended { elapsed = 0 }
+        if ended { elapsed = 0; resetBookmark() }
         started = true
         base = elapsed
         anchor = now
@@ -1116,7 +1237,7 @@ private struct Cinema: View {
         if lines.isEmpty { return "Аниме" }
         if !started { return "Первая реплика" }
         if ended { return "Сцена завершена" }
-        return playing ? "Автопоказ" : "Пауза"
+        return playing ? (rate == 1 ? "Автопоказ" : "Автопоказ · " + String(rate) + "×") : "Пауза"
     }
     private func action(_ symbol: String, _ label: String, _ run: @escaping () -> Void) -> some View {
         Button(action: run) {
@@ -1126,18 +1247,17 @@ private struct Cinema: View {
     private var top: some View {
         HStack {
             action("chevron.left", initialFilm == nil ? "К списку" : "К диалогу") {
-                if initialFilm == nil { reset(); lines = []; picking = false }
+                if initialFilm == nil { remember(); anchor = nil; lines = []; started = false; picking = false }
                 else { isOpen = false }
             }
             Spacer()
             Label(status, systemImage: playing ? "play.fill" : (ended ? "checkmark" : "film"))
                 .font(.subheadline.weight(.semibold)).foregroundStyle(rose)
             Spacer()
-            if started {
-                action("arrow.counterclockwise", "К первой реплике") { reset() }
-            } else {
-                action("doc.badge.plus", "Открыть SRT") { importing = true }
-            }
+            action("list.bullet", "Реплики и скорость") {
+                if playing { sync(); anchor = nil }
+                showCues = true
+            }.disabled(lines.isEmpty)
         }
     }
     @ViewBuilder private var bottom: some View {
@@ -1147,23 +1267,35 @@ private struct Cinema: View {
                 .frame(maxWidth: 350).padding(.horizontal)
             HStack(spacing: 20) {
                 Button("Выбрать ролик") { picking = true }.buttonStyle(.bordered)
-                Button("Открыть SRT") { importing = true }
+                if let old = bookmark {
+                    Button("С " + stamp(old)) { started = true; seek(old); toggle() }.buttonStyle(.borderedProminent).tint(rose).foregroundStyle(ink)
+                } else {
+                    Button("Открыть SRT") { importing = true }
+                }
             }.frame(minHeight: 44)
         } else if ended {
             HStack(spacing: 24) {
                 Button("Ещё раз") { reset() }.buttonStyle(.bordered)
-                Button("К диалогу") { isOpen = false }.buttonStyle(.borderedProminent).tint(rose).foregroundStyle(ink)
+                Button(initialFilm == nil ? "К списку" : "К диалогу") {
+                    if initialFilm == nil { reset(); lines = []; picking = false } else { isOpen = false }
+                }.buttonStyle(.borderedProminent).tint(rose).foregroundStyle(ink)
             }.controlSize(.large)
         } else {
             if !playing {
                 Slider(value: Binding(get: { elapsed }, set: { seek($0) }), in: 0...duration).tint(rose)
                     .accessibilityLabel("Позиция в сцене")
             }
-            HStack(spacing: 22) {
+            HStack(spacing: 6) {
+                action("backward.end.fill", "Предыдущая реплика") { step(-1) }
+                Spacer(minLength: 0)
                 Button("−0,5 с") { sync(); seek(elapsed - 0.5) }.frame(minHeight: 46)
+                Spacer(minLength: 0)
                 action(playing ? "pause.fill" : "play.fill", playing ? "Пауза" : "Продолжить", toggle)
+                Spacer(minLength: 0)
                 Button("+0,5 с") { sync(); seek(elapsed + 0.5) }.frame(minHeight: 46)
-            }.font(.subheadline.monospacedDigit()).foregroundStyle(.white.opacity(0.8))
+                Spacer(minLength: 0)
+                action("forward.end.fill", "Следующая реплика") { step(1) }
+            }.font(.subheadline.monospacedDigit()).foregroundStyle(.white.opacity(0.9))
         }
         HStack(spacing: 12) {
             ProgressView(value: elapsed, total: max(duration,0.001)).tint(rose)
@@ -1208,11 +1340,17 @@ private struct Cinema: View {
             if picking || (initialFilm == nil && lines.isEmpty) { filmList }
             else { player }
         }
-        .onChange(of: ended) { if $0 { completedFilm?(title) } }
+        .sheet(isPresented: $showCues) { cueSheet }
+        .onChange(of: ended) { finished in
+            if finished {
+                resetBookmark()
+                if let initialFilm, trackKey != nil, title == "MOV " + initialFilm { completedFilm?(title) }
+            }
+        }
         .onAppear { wasIdleDisabled = UIApplication.shared.isIdleTimerDisabled; loadFilms() }
-        .onDisappear { UIApplication.shared.isIdleTimerDisabled = wasIdleDisabled }
-        .onChange(of: playing) { running in UIApplication.shared.isIdleTimerDisabled = running || wasIdleDisabled }
-        .onChange(of: phase) { value in if value != .active && playing { sync(); anchor = nil } }
+        .onDisappear { remember(); UIApplication.shared.isIdleTimerDisabled = wasIdleDisabled }
+        .onChange(of: playing) { running in UIApplication.shared.isIdleTimerDisabled = running || wasIdleDisabled; if !running { remember() } }
+        .onChange(of: phase) { value in if value != .active { sync(); anchor = nil; remember() } }
         .task(id: playing) {
             guard playing else { return }
             while !Task.isCancelled && playing {
@@ -1228,15 +1366,12 @@ private struct Cinema: View {
                 let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
                 guard size < 2000000 else { throw CocoaError(.fileReadTooLarge) }
                 let source = try String(contentsOf: url, encoding: .utf8)
-                lines = try TimedLine.parse(source)
-                title = url.lastPathComponent
-                picking = false
-                reset()
+                setTrack(url.lastPathComponent, try TimedLine.parse(source), nil, nil)
             } catch { failed = true }
         }
         .alert("Не удалось открыть субтитры", isPresented: $failed) {
             Button("ОК", role: .cancel) {}
-        } message: { Text("Выберите файл SRT в кодировке UTF-8 размером до 2 МБ.") }
+        } message: { Text("Выберите SRT или WebVTT в кодировке UTF-8 размером до 2 МБ.") }
     }
 }
 
@@ -1255,60 +1390,183 @@ private struct EventPage: Decodable, Identifiable {
     var left: String? = nil
     var right: String? = nil
 }
-private struct EventSummary: View {
+private struct ReadingPoint: Identifiable {
     let page: EventPage
-    let archive: Bool
-    let query: String
-    private var metadata: String {
-        let count: Int
-        if archive { count = page.lines.count }
-        else { count = page.lines.filter { !$0.ru.isEmpty }.count }
-        return "\(page.id) · \(count) репл."
+    let line: Int?
+    var id: String { page.id }
+    init(_ page: EventPage, _ line: Int? = nil) {
+        self.page = page
+        self.line = line
     }
-    private var preview: String {
-        let hit = page.lines.first(where: { $0.source.localizedCaseInsensitiveContains(query) })
-        return hit?.source ?? page.lines.first?.source ?? ""
+    static func locate(_ page: EventPage, _ archive: Bool, _ query: String) -> ReadingPoint? {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if term.isEmpty || page.id.localizedCaseInsensitiveContains(term) ||
+            page.title.localizedCaseInsensitiveContains(term) { return ReadingPoint(page) }
+        if let n = page.day, ("День " + String(n)).localizedCaseInsensitiveContains(term) { return ReadingPoint(page) }
+        let rows = archive ? page.lines : page.lines.filter { !$0.ru.isEmpty }
+        if let i = rows.firstIndex(where: {
+            $0.ru.localizedCaseInsensitiveContains(term) || $0.source.localizedCaseInsensitiveContains(term) ||
+            $0.key.localizedCaseInsensitiveContains(term) || $0.speaker.localizedCaseInsensitiveContains(term)
+        }) { return ReadingPoint(page,i) }
+        return nil
     }
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(page.title.isEmpty ? page.id : page.title).font(.headline)
-            if archive { Text(preview).lineLimit(2) }
-            Text(metadata).font(.caption).foregroundStyle(.secondary)
-        }
+    static func progress(_ page: EventPage, _ archive: Bool) -> Int? {
+        let key = "story." + page.id + (archive ? ".en" : ".ru")
+        guard let index = UserDefaults.standard.object(forKey: key) as? Int else { return nil }
+        return min(max(0,index),max(0,page.lines.count-1))
     }
 }
 
+private struct EventSummary: View {
+    let point: ReadingPoint
+    let archive: Bool
+    private var page: EventPage { point.page }
+    private var rows: [EventLine] { archive ? page.lines : page.lines.filter { !$0.ru.isEmpty } }
+    private var preview: String {
+        let items = rows
+        let index = point.line ?? 0
+        guard items.indices.contains(index) else { return "" }
+        return archive ? items[index].source : items[index].ru
+    }
+    var body: some View {
+        let mark = ReadingPoint.progress(page, archive)
+        HStack(spacing: 12) {
+            if !archive {
+                Image(systemName: page.film != nil ? "film" : (page.left != nil ? "arrow.triangle.branch" : "text.bubble"))
+                    .frame(width: 26).foregroundStyle(rose)
+            }
+            VStack(alignment: .leading, spacing: 5) {
+                Text(page.title.isEmpty ? page.id : page.title).font(.headline)
+                if archive || point.line != nil { Text(preview).font(.subheadline).lineLimit(2) }
+                HStack {
+                    if let i = point.line { Text("К реплике \(i + 1)") }
+                    else if let i = mark { Text("\(i+1) / \(rows.count)") }
+                    else { Text("\(rows.count) репл.") }
+                    if archive { Text(page.id).lineLimit(1) }
+                }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+            Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.secondary)
+        }.contentShape(Rectangle()).padding(.vertical,3)
+    }
+}
 private struct EventLibrary: View {
     @Binding var open: Bool
     @State private var importRevision = 0
     private var pages: [EventPage] { Artwork.story?.archive ?? [] }
     private var route: [EventPage] { Artwork.story?.route ?? [] }
     @AppStorage("story.resume") private var resume = ""
+    @AppStorage("story.pins") private var pins = ""
     @State private var query = ""
     @State private var index = false
-    @State private var selected: EventPage?
-    private var results: [EventPage] {
-        let list = index ? pages : route
-        return list.filter(matches)
+    @State private var selected: ReadingPoint?
+    @State private var films = false
+    @State private var settings = false
+    @AppStorage("reader.swipe") private var swipe = false
+    @AppStorage("reader.fullMotion") private var full = false
+    @AppStorage("portraits") private var portraits = true
+    @AppStorage("largeText") private var large = false
+    private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var results: [ReadingPoint] {
+        (index ? pages : route).compactMap { ReadingPoint.locate($0,index,term) }
     }
-    private func matches(_ page: EventPage) -> Bool {
-        if !index && (page.title.isEmpty || page.id.hasPrefix("decision/")) { return false }
-        if query.isEmpty || page.id.contains(query) { return true }
-        if let n = page.day, ("День " + String(n)).localizedCaseInsensitiveContains(query) { return true }
-        if page.title.localizedCaseInsensitiveContains(query) { return true }
-        return page.lines.contains { $0.source.localizedCaseInsensitiveContains(query) || $0.ru.localizedCaseInsensitiveContains(query) }
+    private func row(_ point: ReadingPoint) -> some View {
+        Button { selected = point } label: {
+            EventSummary(point: point, archive: index)
+        }.buttonStyle(.plain).swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button("С начала сцены") { selected = ReadingPoint(point.page,0) }.tint(rose)
+        }
     }
-    private var dayStarts: [EventPage] {
-        route.filter { $0.start == true }.sorted { ($0.day ?? 0) < ($1.day ?? 0) }
+    private var bookmarked: [EventPage] {
+        pins.split(separator:"|").compactMap { id in route.first { $0.id == String(id) } }
     }
-    private var dayList: some View {
-        Section("По дням · доступные фрагменты") {
-            ForEach(dayStarts) { start in
-                Button { selected = start } label: {
-                    Text("День \(start.day ?? 0) · \(start.title)")
+    private var decisions: [EventPage] {
+        route.filter { $0.left != nil && UserDefaults.standard.object(forKey: "story.choice." + $0.id) != nil }
+    }
+    private func choice(_ p: EventPage) -> String {
+        let key = "story.choice." + p.id
+        if let options = p.choices {
+            let i = UserDefaults.standard.integer(forKey: key)
+            return options.indices.contains(i) ? options[i] : "—"
+        }
+        guard let info = UserDefaults.standard.array(forKey: key) as? [Int], info.count >= 2,
+              let q = BoothQuestion.all.first(where: { $0.id == info[0] }) else { return "—" }
+        let answer = info.count >= 3 ? info[2] : info[1]
+        let side = info[1] == 0 ? "←" : "→"
+        return q.ru[0] + "\n" + side + " " + (answer == 0 ? q.ru[1] : q.ru[2])
+    }
+    @ViewBuilder private var home: some View {
+        if let last = route.first(where: { $0.id == resume }) ?? route.first(where: { $0.start == true }) {
+            Section(resume.isEmpty ? "Начать" : "Продолжить") {
+                row(ReadingPoint(last))
+                Button { films = true } label: { Label("Аниме · Автопоказ", systemImage: "film.stack") }
+            }
+        }
+        if !bookmarked.isEmpty {
+            Section("Закладки") { ForEach(bookmarked) { row(ReadingPoint($0)) } }
+        }
+        Section("По дням") {
+            ForEach(route.filter { $0.start == true }.sorted { ($0.day ?? 0) < ($1.day ?? 0) }) { start in
+                DisclosureGroup {
+                    ForEach(route.filter { $0.day == start.day && !$0.id.hasPrefix("decision/") }) { p in row(ReadingPoint(p)) }
+                } label: {
+                    HStack {
+                        Text("День \(start.day ?? 0)").bold()
+                        Spacer()
+                        if let now = route.first(where: { $0.id == resume }), now.day == start.day {
+                            Image(systemName: "bookmark.fill").font(.caption).foregroundStyle(rose).accessibilityLabel("Текущий день")
+                        }
+                    }
+                }
+            }
+            DisclosureGroup("Отдельные сцены") {
+                ForEach(route.filter { $0.day == nil }) { p in row(ReadingPoint(p)) }
+            }
+        }
+        if !decisions.isEmpty {
+            Section {
+                DisclosureGroup("История ответов") {
+                    ForEach(decisions) { page in
+                        Button { selected = ReadingPoint(page,max(0,page.lines.count-1)) } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(page.title).font(.caption.bold()).foregroundStyle(rose)
+                                Text(choice(page))
+                            }
+                        }.buttonStyle(.plain)
+                    }
                 }
             }
         }
+        Text("Порядок отдельных сцен и имена уточняются. «С пропуском» означает, что часть диалога ещё не переведена. Нажмите название сцены, чтобы перейти к реплике или добавить закладку.")
+            .font(.footnote).foregroundStyle(.secondary)
+    }
+    private var controls: some View {
+        NavigationStack {
+            Form {
+                Section("Чтение") {
+                    Toggle("Свайп вверх вместо касания", isOn: $swipe)
+                    Toggle("Крупный текст", isOn: $large)
+                    Toggle("Аватары", isOn: $portraits)
+                    Toggle("Полные анимации", isOn: $full)
+                }
+                Section("Версия " + releaseName + " (" + buildNumber + ")") {
+                    StoryStatus()
+                    AssetImport(revision: $importRevision)
+                    LabeledContent("Фон", value: Artwork.read("Background/background.png") == nil ? "Нет" : "Загружен")
+                    LabeledContent("Портреты", value: String(Set(portraitsByName.values).filter { Artwork.read("Icons/" + $0 + ".png") != nil }.count))
+                    LabeledContent("Вопросы", value: String(BoothQuestion.all.count))
+                }
+            }.navigationTitle("Настройки").toolbar { Button("Готово") { settings = false } }
+        }.tint(rose)
+    }
+    @ViewBuilder private var searchResults: some View {
+        let hits = results
+        if index { Text("Архив содержит варианты сцен и спойлеры. EVT — порядок реплик внутри события.").font(.footnote).foregroundStyle(.secondary) }
+        if hits.isEmpty {
+            Text("Совпадений нет")
+            Button("Очистить поиск") { query = "" }
+        }
+        ForEach(hits) { point in row(point) }
     }
     var body: some View {
         NavigationStack {
@@ -1317,49 +1575,64 @@ private struct EventLibrary: View {
                     Text("Перевод").tag(false)
                     Text("Архив EN").tag(true)
                 }.pickerStyle(.segmented)
-                if !index && query.isEmpty && !dayStarts.isEmpty { dayList }
-                if !index, query.isEmpty, let last = route.first(where: { $0.id == resume }) {
-                    Button("Продолжить · " + last.title) { selected = last }
-                }
                 if pages.isEmpty {
                     StoryStatus()
                     AssetImport(revision: $importRevision)
-                } else {
-                    Text(index ? "Спойлеры. EVT — порядок вызовов внутри сцены, включая разные ветки. Ниже — исходные файлы." : "Черновик. Имена и переходы между сценами предварительные. Сверяйтесь с экраном. Варианты ответов зависят от выбранной верёвки.")
-                        .font(.footnote).foregroundStyle(.secondary)
                 }
-                ForEach(results) { page in
-                    Button { selected = page } label: {
-                        EventSummary(page: page, archive: index, query: query)
-                    }.foregroundStyle(.white)
-                }
+                else if !index && term.isEmpty { home }
+                else { searchResults }
             }
-            .navigationTitle("Сюжет").searchable(text: $query, prompt: "Сцена или реплика")
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("К диалогу") { open = false } } }
+            .navigationTitle("Сюжет").searchable(text: $query, prompt: "Сцена, персонаж или реплика")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Демо") { open = false } }
+                ToolbarItem(placement: .primaryAction) { Button { settings = true } label: { Image(systemName: "gearshape") }.accessibilityLabel("Настройки") }
+            }
         }.tint(rose)
         .id(importRevision)
-        .fullScreenCover(item: $selected) { page in
-            StorySession(current: page, archive: index, route: route) { selected = nil }
+        .sheet(isPresented: $settings) { controls }
+        .fullScreenCover(isPresented: $films) { Cinema(isOpen: $films) }
+        .fullScreenCover(item: $selected) { point in
+            StorySession(current: point, archive: index, route: route) { selected = nil }
         }
     }
 }
 private struct StorySession: View {
-    @State var current: EventPage
+    @State var current: ReadingPoint
     let archive: Bool
     let route: [EventPage]
     let close: () -> Void
+    @State private var history: [ReadingPoint] = []
+    private func jump(_ page: EventPage) {
+        history.append(ReadingPoint(current.page,ReadingPoint.progress(current.page,archive)))
+        current = ReadingPoint(page)
+    }
+    private func back() {
+        if let prior = history.popLast() { current = prior }
+    }
     var body: some View {
-        EventReader(page: current, archive: archive, route: route, jump: { current = $0 }, close: close).id(current.id)
+        EventReader(page: current.page, archive: archive, route: route, startAt: current.line,
+                    jump: jump, previous: history.isEmpty ? nil : back, close: close).id(current.id)
     }
 }
 private struct EventReader: View {
     let page: EventPage
     let archive: Bool
     let route: [EventPage]
+    let startAt: Int?
     let jump: (EventPage) -> Void
+    let previous: (() -> Void)?
+    @State private var showingLines = false
+    @AppStorage("story.pins") private var pins = ""
+    private var pinned: Bool { pins.split(separator: "|").contains(Substring(page.id)) }
+    private func pin() {
+        var ids = pins.split(separator: "|").map(String.init).filter { $0 != page.id }
+        if !pinned { ids.insert(page.id, at: 0) }
+        pins = ids.joined(separator: "|")
+    }
     let close: () -> Void
     @State private var filmFinished = false
     @State private var openedFilm = false
+    @State private var didOpen = false
     @State private var topHeight: CGFloat = 54
     @State private var ropes = false
     @State private var movie = false
@@ -1374,7 +1647,8 @@ private struct EventReader: View {
     private func select(_ number: Int, _ side: Int) {
         let target = side == 0 ? page.left : page.right
         destination = route.first { $0.id == target }
-        UserDefaults.standard.set([number, side], forKey: routeKey)
+        let flipped = UserDefaults.standard.stringArray(forKey: "booth.flips")?.contains(String(number)) == true
+        UserDefaults.standard.set([number, side, flipped ? 1-side : side], forKey: routeKey)
     }
     private func showEnd(_ proxy: ScrollViewProxy) {
         DispatchQueue.main.async {
@@ -1444,19 +1718,53 @@ private struct EventReader: View {
         .padding(mine ? .leading : .trailing, 40)
         .modifier(ArrivalMotion(mine: mine, enabled: active, reduce: reduced && !full))
     }
+    private var contents: some View {
+        NavigationStack {
+            List {
+                if !archive {
+                    Button { pin() } label: { Label(pinned ? "Убрать закладку" : "Добавить закладку", systemImage: pinned ? "bookmark.fill" : "bookmark") }
+                }
+                if let previous {
+                    Button { showingLines = false; previous() } label: { Label("Предыдущая сцена", systemImage: "chevron.backward.2") }
+                }
+                ForEach(lines.indices, id: \.self) { i in
+                    Button {
+                        move(i - cursor)
+                        showingLines = false
+                    } label: {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(String(i + 1) + "  " + lines[i].speaker).font(.caption.bold()).foregroundStyle(rose)
+                            Text(archive || original ? lines[i].source : lines[i].ru).foregroundStyle(.primary)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }.buttonStyle(.plain).listRowBackground(i == cursor ? rose.opacity(0.18) : Color.clear)
+                }
+            }.navigationTitle(page.title).navigationBarTitleDisplayMode(.inline)
+             .toolbar { Button("Готово") { showingLines = false } }
+        }.tint(rose)
+    }
     private var header: some View {
         HStack {
             Button(action: close) { Image(systemName: "chevron.left").frame(width: 26,height: 26) }.accessibilityLabel("К списку")
             VStack {
                 Text(page.title.isEmpty ? page.id : page.title).font(.headline).lineLimit(2).minimumScaleFactor(0.7)
-                Text("\(cursor + 1) / \(lines.count)").font(.caption.monospacedDigit())
-            }.frame(maxWidth: .infinity).shadow(radius: 3)
+                HStack(spacing: 5) {
+                    if pinned { Image(systemName: "bookmark.fill").foregroundStyle(rose) }
+                    Text("\(cursor + 1) / \(lines.count)").monospacedDigit()
+                    Image(systemName: "chevron.down")
+                }.font(.caption)
+            }.frame(maxWidth: .infinity, minHeight: 44).shadow(radius: 3)
+             .contentShape(Rectangle()).onTapGesture { showingLines = true }
+             .accessibilityAddTraits(.isButton).accessibilityHint("Выбрать реплику или добавить закладку")
             if page.film != nil {
                 Button { filmFinished = false; movie = true } label: { Image(systemName: "film") }.accessibilityLabel("Повторить ролик")
             }
             if !archive && page.film == nil { Button(original ? "RU" : "EN") { original.toggle() } }
-            Button { move(-1) } label: { Image(systemName: "arrow.uturn.backward") }.disabled(cursor == 0).accessibilityLabel("Назад")
+            Button { if cursor == 0 { previous?() } else { move(-1) } } label: { Image(systemName: "arrow.uturn.backward") }.disabled(cursor == 0 && previous == nil).accessibilityLabel("Назад")
         }.readerControls().padding(.horizontal,12).padding(.vertical,4)
+    }
+    private var transitionName: String {
+        if let n = following?.day, n != page.day { return page.gap == true ? "День \(n) · с пропуском" : "День \(n) · следующая глава" }
+        return page.gap == true ? "Далее с пропуском" : "Следующая сцена"
     }
     @ViewBuilder private var footer: some View {
         if cursor + 1 >= lines.count && page.choices != nil {
@@ -1468,8 +1776,8 @@ private struct EventReader: View {
                 else { close() }
             } label: {
                 VStack(spacing: 3) {
-                    if !archive && following != nil { Text(page.gap == true ? "Далее с пропуском" : "Следующая сцена").font(.caption.bold()) }
-                    Text(isQuestion && !archive ? "Выбрать вопрос" : nextLabel).font(.headline)
+                    if !archive && following != nil { Text(transitionName).font(.caption.bold()) }
+                    Text(isQuestion && !archive ? "Выбрать вопрос" : nextLabel).font(.title3.bold()).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
                 }.padding(6)
             }.buttonStyle(.borderedProminent).tint(rose).foregroundStyle(ink).padding(6)
         } else {
@@ -1528,10 +1836,14 @@ private struct EventReader: View {
         }.foregroundStyle(.white).background {
             GeometryReader { box in
                 art("Background/background").resizable().scaledToFill().frame(width: box.size.width,height: box.size.height).clipped()
-                    .overlay(LinearGradient(colors: [.black.opacity(0.64),.black.opacity(0.16),.black.opacity(0.62)],startPoint: .top,endPoint: .bottom))
+                    .overlay(LinearGradient(colors: [.black.opacity(0.48),.clear,.black.opacity(0.4)],startPoint: .top,endPoint: .bottom))
             }.ignoresSafeArea().allowsHitTesting(false)
-        }.onAppear {
-            cursor = min(max(0,UserDefaults.standard.integer(forKey:key)),max(0,lines.count-1))
+        }.sheet(isPresented: $showingLines) { contents }
+        .onAppear {
+            guard !didOpen else { return }
+            didOpen = true
+            cursor = min(max(0,startAt ?? UserDefaults.standard.integer(forKey:key)),max(0,lines.count-1))
+            UserDefaults.standard.set(cursor, forKey: key)
             if !archive { resume = page.id }
             if page.film != nil && !openedFilm {
                 openedFilm = true
@@ -1540,7 +1852,7 @@ private struct EventReader: View {
         }
         .fullScreenCover(isPresented: $movie, onDismiss: {
             if page.film != nil && filmFinished { move(lines.count - 1 - cursor) }
-        }) { Cinema(initialFilm: page.film, completedFilm: { name in filmFinished = name == "MOV " + (page.film ?? "") }, isOpen: $movie) }
+        }) { Cinema(initialFilm: page.film, completedFilm: { name in filmFinished = name == "MOV " + (page.film ?? "") }, initialCue: startAt, isOpen: $movie) }
         .fullScreenCover(isPresented: $ropes,onDismiss: {
             if let target = destination { jump(target) }
         }) { Confessional(picked: select, isOpen: $ropes) }
